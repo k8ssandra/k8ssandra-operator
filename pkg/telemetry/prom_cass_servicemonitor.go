@@ -386,9 +386,11 @@ func (cfg PrometheusResourcer) NewCassServiceMonitor(legacyEndpoints bool) (*pro
 		},
 		Spec: promapi.ServiceMonitorSpec{
 			Selector: metav1.LabelSelector{
+				// k8ssandra-operator puts the cluster-name label only on the all-pods Service.
+				// cass-operator sets prom-metrics only when MCAC is enabled, so it can't be used here.
 				MatchLabels: map[string]string{
-					k8ssandraapi.ManagedByLabel:           "cass-operator",
-					"cassandra.datastax.com/prom-metrics": "true",
+					k8ssandraapi.ManagedByLabel:            "cass-operator",
+					k8ssandraapi.K8ssandraClusterNameLabel: clusterName,
 				},
 				MatchExpressions: []metav1.LabelSelectorRequirement{
 					{Key: cassdcapi.ClusterLabel, Operator: "In", Values: []string{cassdcapi.CleanLabelValue(clusterName)}},
