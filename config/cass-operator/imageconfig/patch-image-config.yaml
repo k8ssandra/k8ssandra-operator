@@ -27,8 +27,7 @@ data:
             registry: "docker.io"
             repository: "k8ssandra"
             name: "medusa"
-            # Temporary CI image for PR #1904. Revert after Medusa PR #1087 is merged and its image is published.
-            tag: "b8ce7c3-tmp"
+            tag: "master"
         reaper:
             registry: "docker.io"
             repository: "thelastpickle"
