@@ -151,7 +151,7 @@ func (c *defaultClient) CreateBackup(ctx context.Context, name string, backupTyp
 func (c *defaultClient) GetBackup(ctx context.Context, backupName string) (*BackupSummary, error) {
 	response, err := c.grpcClient.GetBackup(ctx, &GetBackupRequest{BackupName: backupName})
 	if err != nil {
-		return nil, fmt.Errorf("failed to get backup %s: %s", backupName, err)
+		return nil, fmt.Errorf("failed to get backup %s: %w", backupName, err)
 	}
 	return response.Backup, nil
 }

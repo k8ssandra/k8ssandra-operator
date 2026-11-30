@@ -42,6 +42,8 @@ import (
 	"github.com/k8ssandra/k8ssandra-operator/pkg/config"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/medusa"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/shared"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // MedusaBackupJobReconciler reconciles a MedusaBackupJob object
@@ -257,29 +259,35 @@ func (r *MedusaBackupJobReconciler) setFinishTime(ctx context.Context, backupJob
 }
 
 func (r *MedusaBackupJobReconciler) getBackupSummary(ctx context.Context, backup *medusav1alpha1.MedusaBackupJob, pods []corev1.Pod, cassdc *cassdcapi.CassandraDatacenter, logger logr.Logger) (*medusa.BackupSummary, error) {
-	// every node sees the same backups, so any pod that answers can provide the summary
+	// every node sees the same backups, so any pod that answers can provide the summary, and any
+	// pod that answers that the backup does not exist is enough to know it is absent
 	var lastErr error
-	absentEverywhere := true
 	for _, pod := range pods {
 		remoteBackup, err := getBackup(ctx, backup.Name, &pod, cassdc, r.Client, r.ClientFactory, logger)
 		if err != nil {
+			if backupAbsent(err, backup.Name) {
+				logger.Error(err, "backup does not exist", "CassandraPod", pod.Name)
+				return nil, reconcile.TerminalError(fmt.Errorf("backup summary couldn't be found: %w", err))
+			}
 			logger.Error(err, "failed to get backup", "CassandraPod", pod.Name)
 			lastErr = err
-			absentEverywhere = absentEverywhere && backupAbsent(err, backup.Name)
 			continue
 		}
 		if remoteBackup == nil {
+			// an empty answer does not say that the backup is absent, so it must not end the job
 			logger.Info("backup summary is nil", "CassandraPod", pod.Name)
+			lastErr = fmt.Errorf("pod %s returned an empty summary for backup %s", pod.Name, backup.Name)
 			continue
 		}
 		logger.Info("found backup", "CassandraPod", pod.Name, "Backup", remoteBackup.BackupName)
 		return remoteBackup, nil
 	}
-	if lastErr != nil && !absentEverywhere {
-		// at least one pod failed for some other reason, so the backup may well be there
-		return nil, fmt.Errorf("backup summary couldn't be found, and some pods could not be queried: %w", lastErr)
+	if lastErr == nil {
+		// there was no pod to ask
+		return nil, fmt.Errorf("backup summary couldn't be found, no pod could be queried")
 	}
-	return nil, reconcile.TerminalError(fmt.Errorf("backup summary couldn't be found"))
+	// no pod could tell whether the backup exists, so it may well be there
+	return nil, fmt.Errorf("backup summary couldn't be found, no pod could be queried successfully: %w", lastErr)
 }
 
 func getBackup(ctx context.Context, name string, pod *corev1.Pod, cassdc *cassdcapi.CassandraDatacenter, c client.Client, clientFactory medusa.ClientFactory, logger logr.Logger) (*medusa.BackupSummary, error) {
@@ -296,9 +304,13 @@ func getBackup(ctx context.Context, name string, pod *corev1.Pod, cassdc *cassdc
 }
 
 // Medusa does not answer NOT_FOUND for a backup it does not have, it fails the call with a plain
-// INTERNAL error, so the message is the only thing we can go by. Match the whole sentence, since
-// other failures, a missing bucket for instance, also talk about something not existing.
+// INTERNAL error, so the message is the main thing we can go by. Match the whole sentence, since
+// other failures, a missing bucket for instance, also talk about something not existing. A
+// NOT_FOUND status is accepted too, in case a Medusa version starts using it.
 func backupAbsent(err error, name string) bool {
+	if status.Code(err) == codes.NotFound {
+		return true
+	}
 	return strings.Contains(err.Error(), fmt.Sprintf("The backup %s does not exist", name))
 }
 
@@ -309,8 +321,13 @@ func (r *MedusaBackupJobReconciler) createMedusaBackup(ctx context.Context, back
 	backupResource := &medusav1alpha1.MedusaBackup{}
 	err := r.Get(ctx, backupKey, backupResource)
 	if err == nil {
-		// the backup already exists, nothing to do
-		return nil
+		if !backupResource.Status.FinishTime.IsZero() {
+			// the backup already exists and is complete, nothing to do
+			return nil
+		}
+		// an earlier attempt created the backup but failed to fill in its status
+		logger.Info("MedusaBackup exists without a status, completing it", "MedusaBackup", backup.Name)
+		return r.patchMedusaBackupStatus(ctx, backupResource, backup, backupSummary, logger)
 	}
 	if !apiErrors.IsNotFound(err) {
 		// we do not know whether the MedusaBackup exists, so we must not report success
@@ -319,8 +336,6 @@ func (r *MedusaBackupJobReconciler) createMedusaBackup(ctx context.Context, back
 	}
 
 	// Backup doesn't exist, create it
-	startTime := backup.Status.StartTime
-	finishTime := metav1.Now()
 	logger.Info("Creating Cassandra Backup", "Backup", backup.Name)
 	backupResource = &medusav1alpha1.MedusaBackup{
 		ObjectMeta: metav1.ObjectMeta{
@@ -338,9 +353,15 @@ func (r *MedusaBackupJobReconciler) createMedusaBackup(ctx context.Context, back
 	}
 
 	logger.Info("Created Medusa Backup", "Backup", backupResource)
+	return r.patchMedusaBackupStatus(ctx, backupResource, backup, backupSummary, logger)
+}
+
+// patchMedusaBackupStatus fills in the status of a MedusaBackup. The whole status is written in a
+// single patch, so a MedusaBackup with no finish time is one whose status still has to be written.
+func (r *MedusaBackupJobReconciler) patchMedusaBackupStatus(ctx context.Context, backupResource *medusav1alpha1.MedusaBackup, backup *medusav1alpha1.MedusaBackupJob, backupSummary *medusa.BackupSummary, logger logr.Logger) error {
 	backupPatch := client.MergeFrom(backupResource.DeepCopy())
-	backupResource.Status.StartTime = startTime
-	backupResource.Status.FinishTime = finishTime
+	backupResource.Status.StartTime = backup.Status.StartTime
+	backupResource.Status.FinishTime = metav1.Now()
 	backupResource.Status.TotalNodes = backupSummary.TotalNodes
 	backupResource.Status.FinishedNodes = backupSummary.FinishedNodes
 	backupResource.Status.TotalFiles = backupSummary.TotalObjects
