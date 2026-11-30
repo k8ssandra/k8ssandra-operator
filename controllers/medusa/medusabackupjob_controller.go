@@ -259,24 +259,22 @@ func (r *MedusaBackupJobReconciler) setFinishTime(ctx context.Context, backupJob
 }
 
 func (r *MedusaBackupJobReconciler) getBackupSummary(ctx context.Context, backup *medusav1alpha1.MedusaBackupJob, pods []corev1.Pod, cassdc *cassdcapi.CassandraDatacenter, logger logr.Logger) (*medusa.BackupSummary, error) {
-	// every node sees the same backups, so any pod that answers can provide the summary, and any
-	// pod that answers that the backup does not exist is enough to know it is absent
+	// every node sees the same backups, so any pod that answers can provide the summary
 	var lastErr error
+	absentEverywhere := true
 	for _, pod := range pods {
 		remoteBackup, err := getBackup(ctx, backup.Name, &pod, cassdc, r.Client, r.ClientFactory, logger)
 		if err != nil {
-			if backupAbsent(err, backup.Name) {
-				logger.Error(err, "backup does not exist", "CassandraPod", pod.Name)
-				return nil, reconcile.TerminalError(fmt.Errorf("backup summary couldn't be found: %w", err))
-			}
 			logger.Error(err, "failed to get backup", "CassandraPod", pod.Name)
 			lastErr = err
+			absentEverywhere = absentEverywhere && backupAbsent(err, backup.Name)
 			continue
 		}
 		if remoteBackup == nil {
 			// an empty answer does not say that the backup is absent, so it must not end the job
 			logger.Info("backup summary is nil", "CassandraPod", pod.Name)
 			lastErr = fmt.Errorf("pod %s returned an empty summary for backup %s", pod.Name, backup.Name)
+			absentEverywhere = false
 			continue
 		}
 		logger.Info("found backup", "CassandraPod", pod.Name, "Backup", remoteBackup.BackupName)
@@ -286,8 +284,12 @@ func (r *MedusaBackupJobReconciler) getBackupSummary(ctx context.Context, backup
 		// there was no pod to ask
 		return nil, fmt.Errorf("backup summary couldn't be found, no pod could be queried")
 	}
-	// no pod could tell whether the backup exists, so it may well be there
-	return nil, fmt.Errorf("backup summary couldn't be found, no pod could be queried successfully: %w", lastErr)
+	if !absentEverywhere {
+		// at least one pod could not tell whether the backup exists, so it may well be there
+		return nil, fmt.Errorf("backup summary couldn't be found, and some pods could not be queried: %w", lastErr)
+	}
+	// only a backup that every pod reports as absent ends the job without a MedusaBackup
+	return nil, reconcile.TerminalError(fmt.Errorf("backup summary couldn't be found on any pod: %w", lastErr))
 }
 
 func getBackup(ctx context.Context, name string, pod *corev1.Pod, cassdc *cassdcapi.CassandraDatacenter, c client.Client, clientFactory medusa.ClientFactory, logger logr.Logger) (*medusa.BackupSummary, error) {

@@ -824,8 +824,13 @@ func TestMedusaBackupJobCreatesBackupBeforeFinishing(t *testing.T) {
 			reconciles:     1, expectErr: true, expectBackup: false, expectFinishTime: false,
 		},
 		{
-			// every node sees the same backups, so one pod saying it is absent is enough
-			name: "finishes when absent although another pod cannot be queried", pods: 2, failures: 1,
+			// only a backup that every pod reports as absent ends the job
+			name: "retries when absent on one pod but another cannot be queried", pods: 2, failures: 1,
+			summaries:  []*medusa.BackupSummary{summaryOf("some-other-backup")},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: false,
+		},
+		{
+			name: "finishes when every pod reports the backup absent", pods: 2, failures: 0,
 			summaries:  []*medusa.BackupSummary{summaryOf("some-other-backup")},
 			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: true,
 		},
