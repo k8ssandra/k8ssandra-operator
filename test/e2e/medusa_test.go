@@ -120,25 +120,25 @@ func runMedusaPitrWorkflows(t *testing.T, ctx context.Context, namespace string,
 		}
 	}
 
-	run(1, "01_W1_enable_pitr_after_backup", func(t *testing.T) { s.enable(t, !recovery) })
+	run(1, "01_enable_pitr_after_backup_and_verify_pod_roll", func(t *testing.T) { s.enable(t, !recovery) })
 	run(2, "02_config_and_pitr_base_backup", s.backupWithPitr, 1)
 	run(3, "03_archiver_uploads_and_lifecycle", s.archive, 2)
 	run(4, "04_record_target_timestamp", s.recordTarget, 3)
 	run(5, "05_insert_and_delete_after_target", s.writeAfterTarget, 4)
 
-	// Recovery has a fresh fixture and only needs the archived window and the base
-	// backup. Keeping it with W5 gives both matrix entries time for teardown.
+	// Run corrupt-segment recovery and PITR disablement on a fresh fixture
+	// so both E2E entries have time for cleanup.
 	if recovery {
 		run(10, "10_corrupt_segment_and_recover_from_backup", s.corruptSegment, 5)
-		run(13, "W5_disable_pitr", s.disable, 1)
+		run(13, "disable_pitr_and_verify_pod_roll", s.disable, 1)
 		return
 	}
 
-	run(6, "06_W2_in_place_restore_and_final_upload", s.restoreInPlace, 5)
+	run(6, "06_in_place_restore_and_final_upload", s.restoreInPlace, 5)
 	run(7, "07_in_place_restore_rows", afterInPlace(s.verifyInPlace))
 	run(11, "fault_storage_unreachable", afterInPlace(s.storageUnavailable))
 	run(12, "fault_manual_pod_deletion", afterInPlace(s.deletePodDuringWrites))
-	run(8, "08_W3_out_of_place_with_pitr_unset", s.restoreOutOfPlace, 5)
+	run(8, "08_restore_to_second_cluster_with_pitr_unset", s.restoreOutOfPlace, 5)
 	run(9, "09_reject_target_without_pitr_base", s.rejectBeforeBase, 2)
 }
 

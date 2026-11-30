@@ -3,11 +3,14 @@ kind: K8ssandraCluster
 metadata:
   name: test
   annotations:
-    # The out-of-place target is created in step 8. A single-plane run uses the source context.
+    # The restore test creates a second Cassandra cluster in this Kubernetes context
+    # when multiple data planes are available. With one data plane, both Cassandra
+    # clusters run in the same Kubernetes context.
     e2e.k8ssandra.io/pitr-target-context: kind-k8ssandra-1
 spec:
   medusa:
-    # The first backup must be taken before PITR is enabled in step 1.
+    # Leave PITR unset so the first backup has no PITR snapshot-time marker.
+    # The test then enables PITR and verifies that the pods roll.
     purgeBackups: false
     storageProperties:
       storageProvider: s3_compatible
