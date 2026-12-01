@@ -105,11 +105,6 @@ func runMedusaPitrWorkflows(t *testing.T, ctx context.Context, namespace string,
 			ran = !t.Failed()
 		})
 		available[number] = passed && ran
-		// An expected failure is reported as a passing wrapper, but cannot
-		// provide the state that subsequent steps need.
-		if s.expectedFailure == number {
-			available[number] = false
-		}
 	}
 	afterInPlace := func(step func(*testing.T)) func(*testing.T) {
 		return func(t *testing.T) {

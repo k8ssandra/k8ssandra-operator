@@ -33,28 +33,23 @@ const (
 	pitrGrace           = 120*time.Second + 2*pitrInterval
 	pitrNodeCount       = 2
 	pitrChurnBatches    = 16
-	pitrEntryPointGap   = "https://github.com/thelastpickle/cassandra-medusa/issues/1029"
-	pitrPrepareGap      = "https://github.com/thelastpickle/cassandra-medusa/issues/1027"
 )
 
-var errNoPitrWorkloadSegments = errors.New("no workload segments were archived on any pod")
-
 type medusaPitrTest struct {
-	ctx             context.Context
-	f               *framework.E2eFramework
-	cluster         framework.ClusterKey
-	source          framework.ClusterKey
-	prefix          string
-	bucket          string
-	toolbox         framework.ClusterKey
-	firstBackup     string
-	baseBackup      string
-	betweenBackups  time.Time
-	target          time.Time
-	targetObjects   map[string]pitrObject
-	beforeWorkload  map[string]pitrObject
-	inPlaceStatus   medusa.MedusaRestoreJobStatus
-	expectedFailure int
+	ctx            context.Context
+	f              *framework.E2eFramework
+	cluster        framework.ClusterKey
+	source         framework.ClusterKey
+	prefix         string
+	bucket         string
+	toolbox        framework.ClusterKey
+	firstBackup    string
+	baseBackup     string
+	betweenBackups time.Time
+	target         time.Time
+	targetObjects  map[string]pitrObject
+	beforeWorkload map[string]pitrObject
+	inPlaceStatus  medusa.MedusaRestoreJobStatus
 }
 
 func newMedusaPitrTest(ctx context.Context, namespace string, f *framework.E2eFramework) *medusaPitrTest {
@@ -117,30 +112,12 @@ INSERT INTO pitr_e2e.rows (id, value) VALUES (3, 'replayed-and-later-deleted');
 INSERT INTO pitr_e2e.rows (id, value) VALUES (4, 'replayed');
 `))
 	require.NoError(t, s.writeChurn(s.ctx, pods[0].Name, "ALL", pitrChurnBatches))
-	// The legacy init container does not arm Cassandra archiving. Both image
-	// paths validate the same per-node uploads and spool ages.
-	legacyStartup := true
-	for _, pod := range pods {
-		log, err := s.logs(s.ctx, s.source, pod.Name, "medusa-restore", false)
-		require.NoError(t, err)
-		legacyStartup = legacyStartup && strings.Contains(log, "BACKUP_NAME env var not set, skipping restore operation")
-	}
-	if legacyStartup {
-		err := s.waitForWorkloadArchive(pods, 3*pitrInterval)
-		if err != nil && !errors.Is(err, errNoPitrWorkloadSegments) {
-			require.NoError(t, err)
-		}
-		s.expectFailUntilMedusa(t, 3, pitrEntryPointGap, errNoPitrWorkloadSegments.Error(), func() error {
-			return err
-		})
-		return
-	}
-	require.NoError(t, s.waitForWorkloadArchive(pods, polling.medusaPitrArchive.timeout))
+	require.NoError(t, s.waitForWorkloadArchive(pods))
 }
 
-func (s *medusaPitrTest) waitForWorkloadArchive(pods []corev1.Pod, timeout time.Duration) error {
+func (s *medusaPitrTest) waitForWorkloadArchive(pods []corev1.Pod) error {
 	var lastCheck error
-	err := wait.PollUntilContextTimeout(s.ctx, polling.medusaPitrArchive.interval, timeout, true, func(context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(s.ctx, polling.medusaPitrArchive.interval, polling.medusaPitrArchive.timeout, true, func(context.Context) (bool, error) {
 		lastCheck = s.checkWorkloadArchive(pods)
 		return lastCheck == nil, nil
 	})
@@ -155,7 +132,6 @@ func (s *medusaPitrTest) checkWorkloadArchive(pods []corev1.Pod) error {
 	if err != nil {
 		return err
 	}
-	anyUploads := false
 	var shortfalls []string
 	for _, pod := range pods {
 		archived := objectsForPod(objects, pod.Name)
@@ -163,7 +139,6 @@ func (s *medusaPitrTest) checkWorkloadArchive(pods []corev1.Pod) error {
 			_, existed := s.beforeWorkload[object.Key]
 			return existed
 		})
-		anyUploads = anyUploads || len(archived) > 0
 		if len(archived) < 2 {
 			shortfalls = append(shortfalls, fmt.Sprintf("%s has %d", pod.Name, len(archived)))
 		}
@@ -176,11 +151,6 @@ func (s *medusaPitrTest) checkWorkloadArchive(pods []corev1.Pod) error {
 				return fmt.Errorf("%s spool file %s is %s old, exceeding %s", pod.Name, name, age, 2*pitrInterval)
 			}
 		}
-	}
-	// The known legacy failure is total absence of uploads. Partial uploads,
-	// stale spool files, and read errors must still fail the test.
-	if !anyUploads {
-		return errNoPitrWorkloadSegments
 	}
 	if len(shortfalls) > 0 {
 		return fmt.Errorf("expected at least two workload segments per pod: %s", strings.Join(shortfalls, ", "))
@@ -266,7 +236,6 @@ func (s *medusaPitrTest) restoreOutOfPlace(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, job.Status.RestorePrepared, job.Status.Message)
 
-	var legacyRejection string
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		current := &cassdcapi.CassandraDatacenter{}
 		require.NoError(c, s.f.Get(s.ctx, target, current))
@@ -290,26 +259,11 @@ func (s *medusaPitrTest) restoreOutOfPlace(t *testing.T) {
 		for _, base := range restoreMapping.Pitr.NodeBackups {
 			require.Equal(c, s.baseBackup, base)
 		}
-		pods, err := s.pods(target)
-		require.NoError(c, err)
-		for _, pod := range pods {
-			log, err := s.logs(s.ctx, target, pod.Name, "medusa-restore", false)
-			if err == nil && strings.Contains(log, "PITR restore requested, but PITR is disabled") {
-				legacyRejection = log
-				return
-			}
-		}
 		latest := &medusa.MedusaRestoreJob{}
 		require.NoError(c, s.f.Get(s.ctx, pitrJobKey(target, job.Name), latest))
 		require.False(c, latest.Status.FinishTime.IsZero())
 		require.Empty(c, latest.Status.Message)
 	}, polling.medusaRestoreDone.timeout, polling.medusaPitrArchive.interval)
-	if legacyRejection != "" {
-		s.expectFailUntilMedusa(t, 8, pitrEntryPointGap, "PITR restore requested, but PITR is disabled", func() error {
-			return fmt.Errorf("restore init container rejected the request: %s", legacyRejection)
-		})
-		return
-	}
 	s.checkLifecycle(t, s.readyPods(t, target), false)
 	s.verifyRows(t, target, targetName, pitrTargetRows())
 }
@@ -328,13 +282,6 @@ func (s *medusaPitrTest) rejectBeforeBase(t *testing.T) {
 	require.False(t, dc.Spec.Stopped)
 	require.Equal(t, podUIDs(oldPods), podUIDs(s.readyPods(t, s.source)))
 	require.False(t, job.Status.FinishTime.IsZero())
-	const unsupported = "the Medusa image does not support PITR"
-	if strings.Contains(job.Status.Message, unsupported) {
-		s.expectFailUntilMedusa(t, 9, pitrPrepareGap, unsupported, func() error {
-			return errors.New(job.Status.Message)
-		})
-		return
-	}
 	require.Contains(t, job.Status.Message, "rejected by Medusa")
 }
 
@@ -438,17 +385,6 @@ func (s *medusaPitrTest) requireRestoreFinished(t *testing.T, dc framework.Clust
 	require.True(t, finished.Status.RestorePrepared, finished.Status.Message)
 	require.Empty(t, finished.Status.Message)
 	return finished
-}
-
-// expectFailUntilMedusa requires the known Medusa error. An unexpected
-// success or unrelated error fails the sub-test.
-func (s *medusaPitrTest) expectFailUntilMedusa(t *testing.T, step int, issue, failure string, check func() error) {
-	t.Helper()
-	s.expectedFailure = step
-	t.Run("expected_failure", func(t *testing.T) {
-		require.ErrorContains(t, check(), failure, "expected Medusa gap %s", issue)
-		t.Logf("EXPECTED FAILURE: %s (%s)", failure, issue)
-	})
 }
 
 func pitrTargetRows() map[int]string {
