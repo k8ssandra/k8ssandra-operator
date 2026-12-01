@@ -1,0 +1,46 @@
+apiVersion: k8ssandra.io/v1alpha1
+kind: K8ssandraCluster
+metadata:
+  name: test
+  annotations:
+    # The restore test creates a second Cassandra cluster in this Kubernetes context
+    # when multiple data planes are available. With one data plane, both Cassandra
+    # clusters run in the same Kubernetes context.
+    e2e.k8ssandra.io/pitr-target-context: kind-k8ssandra-1
+spec:
+  medusa:
+    # Leave PITR unset so the first backup has no PITR snapshot-time marker.
+    # The test then enables PITR and verifies that the pods roll.
+    purgeBackups: false
+    storageProperties:
+      storageProvider: s3_compatible
+      bucketName: k8ssandra-medusa
+      prefix: pitr-e2e
+      storageSecretRef:
+        name: medusa-bucket-key
+      host: silo-service
+      port: 9000
+      secure: false
+  cassandra:
+    serverVersion: 4.1.8
+    datacenters:
+      - metadata:
+          name: dc1
+        k8sContext: kind-k8ssandra-0
+        size: 2
+        racks:
+          - name: rack1
+        storageConfig:
+          cassandraDataVolumeClaimSpec:
+            storageClassName: standard
+            accessModes:
+              - ReadWriteOnce
+            resources:
+              requests:
+                storage: 5Gi
+        config:
+          cassandraYaml:
+            # Seal real commitlog segments with a small workload.
+            commitlog_segment_size: 1MiB
+          jvmOptions:
+            heapSize: 512Mi

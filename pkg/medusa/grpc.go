@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	// DefaultCallTimeout bounds the short Medusa calls (AsyncBackup, BackupStatus). They only start or look up
-	// an operation and should return quickly.
+	// DefaultCallTimeout bounds the short Medusa calls (AsyncBackup, BackupStatus, GetBackup). They only start
+	// or look up a single operation or backup and should return quickly.
 	DefaultCallTimeout = 45 * time.Second
 	// DefaultListTimeout bounds calls that read the backup index from the storage backend (GetBackups,
 	// PrepareRestore).
@@ -159,6 +159,9 @@ type Client interface {
 	// CreateBackup starts an asynchronous backup. Default timeout: DefaultCallTimeout.
 	CreateBackup(ctx context.Context, name string, backupType string) (*BackupResponse, error)
 
+	// GetBackup looks up a single backup. Default timeout: DefaultCallTimeout.
+	GetBackup(ctx context.Context, backupName string) (*BackupSummary, error)
+
 	// GetBackups default timeout: DefaultListTimeout.
 	GetBackups(ctx context.Context) ([]*BackupSummary, error)
 
@@ -199,6 +202,16 @@ func (c *defaultClient) CreateBackup(ctx context.Context, name string, backupTyp
 	}
 
 	return resp, err
+}
+
+func (c *defaultClient) GetBackup(ctx context.Context, backupName string) (*BackupSummary, error) {
+	ctx, cancel := withDefaultTimeout(ctx, DefaultCallTimeout)
+	defer cancel()
+	response, err := c.grpcClient.GetBackup(ctx, &GetBackupRequest{BackupName: backupName})
+	if err != nil {
+		return nil, fmt.Errorf("failed to get backup %s: %w", backupName, err)
+	}
+	return response.Backup, nil
 }
 
 func (c *defaultClient) GetBackups(ctx context.Context) ([]*BackupSummary, error) {
