@@ -27,7 +27,7 @@ data:
             registry: "docker.io"
             repository: "k8ssandra"
             name: "medusa"
-            tag: "master"
+            tag: "0.32.0"
         reaper:
             registry: "docker.io"
             repository: "thelastpickle"

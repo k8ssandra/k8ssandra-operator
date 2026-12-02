@@ -25,7 +25,7 @@ import (
 
 // MedusaRestoreJobSpec defines the desired state of MedusaRestoreJob
 type MedusaRestoreJobSpec struct {
-	// The name of the MedusaBackup to restore. Mutually exclusive with TargetTimestamp.
+	// The name of the MedusaBackup to restore. Set exactly one of Backup and TargetTimestamp.
 	// +optional
 	Backup string `json:"backup,omitempty"`
 
@@ -33,7 +33,7 @@ type MedusaRestoreJobSpec struct {
 	// Either an RFC3339 timestamp with a required zone (for example 2026-11-03T10:35:11.123Z) or
 	// Unix epoch seconds as a decimal string (for example 1721046600.5).
 	// Cassandra replays to millisecond precision, finer precision is lost.
-	// Mutually exclusive with Backup. The base backups must have been taken with pitr.enabled=true.
+	// Set exactly one of TargetTimestamp and Backup. The base backups must have been taken with pitr.enabled=true.
 	// +optional
 	TargetTimestamp string `json:"targetTimestamp,omitempty"`
 
@@ -56,6 +56,8 @@ type MedusaRestoreJobStatus struct {
 
 	FinishTime metav1.Time `json:"finishTime,omitempty"`
 
+	// DatacenterStopped records when the restore controller first observes the datacenter as stopped.
+	// Pods may still be terminating at that point. The PITR stuck-restore notice uses this timestamp.
 	DatacenterStopped metav1.Time `json:"datacenterStopped,omitempty"`
 
 	InProgress []string `json:"inProgress,omitempty"`
@@ -64,7 +66,8 @@ type MedusaRestoreJobStatus struct {
 
 	Failed []string `json:"failed,omitempty"`
 
-	// Message gives the reason why restore operation failed
+	// Message holds the terminal failure reason or a notice when a PITR restore is still waiting
+	// for its datacenter to become ready more than 60 minutes after stopping it.
 	Message string `json:"message,omitempty"`
 }
 
@@ -102,7 +105,7 @@ type PitrRestoreBlock struct {
 	// of Cassandra's restore_point_in_time when it renders the replay configuration.
 	TargetTimestamp string `json:"target_timestamp"`
 
-	// NodeBackups maps each node to the name of the base backup it restores from.
+	// NodeBackups maps each source node to the name of its selected base backup.
 	NodeBackups map[string]string `json:"node_backups"`
 }
 

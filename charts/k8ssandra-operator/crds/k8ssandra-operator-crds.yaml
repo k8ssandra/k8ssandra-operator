@@ -25045,7 +25045,8 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                   pitr:
-                    description: Pitr configures point-in-time restore (PITR).
+                    description: Pitr configures Medusa commitlog archiving. Changing
+                      or removing this block rolls the Cassandra pods.
                     properties:
                       archiveIntervalSeconds:
                         description: |-
@@ -25056,8 +25057,9 @@ spec:
                       enabled:
                         default: false
                         description: |-
-                          Enabled turns on PITR. The operator then configures Medusa to archive commit logs,
-                          accepts PITR restores, and configures Vector to scrape the archiving status from Medusa.
+                          Enabled turns on commitlog archiving and makes new backups eligible for PITR.
+                          A restore target can replay archived commitlogs with archiving disabled.
+                          When Vector is enabled, it scrapes Medusa's metrics for PITR-enabled datacenters.
                         type: boolean
                       spoolDir:
                         description: |-
@@ -30023,8 +30025,8 @@ spec:
             description: MedusaRestoreJobSpec defines the desired state of MedusaRestoreJob
             properties:
               backup:
-                description: The name of the MedusaBackup to restore. Mutually exclusive
-                  with TargetTimestamp.
+                description: The name of the MedusaBackup to restore. Set exactly
+                  one of Backup and TargetTimestamp.
                 type: string
               cassandraDatacenter:
                 description: Name of the Cassandra datacenter to perform the restore
@@ -30036,7 +30038,7 @@ spec:
                   Either an RFC3339 timestamp with a required zone (for example 2026-11-03T10:35:11.123Z) or
                   Unix epoch seconds as a decimal string (for example 1721046600.5).
                   Cassandra replays to millisecond precision, finer precision is lost.
-                  Mutually exclusive with Backup. The base backups must have been taken with pitr.enabled=true.
+                  Set exactly one of TargetTimestamp and Backup. The base backups must have been taken with pitr.enabled=true.
                 type: string
             required:
             - cassandraDatacenter
@@ -30045,6 +30047,9 @@ spec:
             description: MedusaRestoreJobStatus defines the observed state of MedusaRestoreJob
             properties:
               datacenterStopped:
+                description: |-
+                  DatacenterStopped records when the restore controller first observes the datacenter as stopped.
+                  Pods may still be terminating at that point. The PITR stuck-restore notice uses this timestamp.
                 format: date-time
                 type: string
               failed:
@@ -30063,7 +30068,9 @@ spec:
                   type: string
                 type: array
               message:
-                description: Message gives the reason why restore operation failed
+                description: |-
+                  Message holds the terminal failure reason or a notice when a PITR restore is still waiting
+                  for its datacenter to become ready more than 60 minutes after stopping it.
                 type: string
               restoreKey:
                 description: A unique key that identifies the restore operation.
@@ -30096,8 +30103,8 @@ spec:
                       node_backups:
                         additionalProperties:
                           type: string
-                        description: NodeBackups maps each node to the name of the
-                          base backup it restores from.
+                        description: NodeBackups maps each source node to the name
+                          of its selected base backup.
                         type: object
                       target_timestamp:
                         description: |-
