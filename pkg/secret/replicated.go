@@ -108,17 +108,46 @@ func ReconcileSecret(ctx context.Context, c client.Client, secretName string, kc
 func ReconcileReplicatedSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, kc *api.K8ssandraCluster, logger logr.Logger) error {
 	replicationTargets := make([]replicationapi.ReplicationTarget, 0, len(kc.Spec.Cassandra.Datacenters))
 	for _, dcTemplate := range kc.Spec.Cassandra.Datacenters {
-		if dcTemplate.K8sContext != "" || dcTemplate.Meta.Namespace != "" {
-			replicationTargets = append(replicationTargets, replicationapi.ReplicationTarget{
-				K8sContextName: dcTemplate.K8sContext,
-				Namespace:      dcTemplate.Meta.Namespace,
-			})
+		target := replicationapi.ReplicationTarget{
+			K8sContextName: dcTemplate.K8sContext,
+			Namespace:      dcTemplate.Meta.Namespace,
 		}
+		if target.K8sContextName == "" &&
+			replicationapi.ResolveReplicationTargetNamespace(kc.Namespace, target) == kc.Namespace {
+			continue
+		}
+		replicationTargets = appendUniqueReplicationTarget(replicationTargets, target, kc.Namespace)
+	}
+
+	if len(replicationTargets) == 0 {
+		return deleteObsoleteOwnedReplicatedSecret(ctx, c, kc, logger)
 	}
 
 	targetRepSec := generateReplicatedSecret(client.ObjectKey{Namespace: kc.Namespace, Name: kc.Name}, replicationTargets)
 
 	return createOrUpdateReplicatedSecret(ctx, targetRepSec, kc, scheme, c, logger)
+}
+
+func deleteObsoleteOwnedReplicatedSecret(
+	ctx context.Context,
+	c client.Client,
+	kc *api.K8ssandraCluster,
+	logger logr.Logger,
+) error {
+	key := client.ObjectKey{Namespace: kc.Namespace, Name: kc.Name}
+	replicatedSecret := &replicationapi.ReplicatedSecret{}
+	if err := c.Get(ctx, key, replicatedSecret); err != nil {
+		if errors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !metav1.IsControlledBy(replicatedSecret, kc) {
+		return nil
+	}
+
+	logger.Info("Deleting obsolete ReplicatedSecret with no replication targets", "ReplicatedSecret", key)
+	return c.Delete(ctx, replicatedSecret)
 }
 
 func HasReplicatedSecrets(ctx context.Context, c client.Client, kcKey client.ObjectKey, targetContext string) bool {
@@ -158,6 +187,11 @@ func generateReplicatedSecret(kcKey client.ObjectKey, replicationTargets []repli
 }
 
 func requiresUpdate(current, desired *replicationapi.ReplicatedSecret) bool {
+	return !replicationapi.HasValidReplicatedSecretSpecHash(current) ||
+		requiresDesiredStateUpdate(current, desired)
+}
+
+func requiresDesiredStateUpdate(current, desired *replicationapi.ReplicatedSecret) bool {
 	// Ensure our labels are there (allow additionals) and our selector is there (nothing else) and replicationTargets has at least our targets
 	// Selector must not change
 	if !reflect.DeepEqual(current.Spec.Selector, desired.Spec.Selector) {
@@ -192,25 +226,23 @@ func requiresUpdate(current, desired *replicationapi.ReplicatedSecret) bool {
 func ReconcileMedusaReplicatedSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, kc *api.K8ssandraCluster, logger logr.Logger) error {
 	replicationTargets := make([]replicationapi.ReplicationTarget, 0, len(kc.Spec.Cassandra.Datacenters))
 	for _, dcTemplate := range kc.Spec.Cassandra.Datacenters {
-		replicationTargets = append(replicationTargets,
-			replicationapi.ReplicationTarget{
-				K8sContextName: dcTemplate.K8sContext,
-				Namespace:      utils.FirstNonEmptyString(dcTemplate.Meta.Namespace, kc.Namespace),
-				TargetPrefix:   kc.SanitizedName() + "-",
-				DropLabels:     []string{medusaApi.MedusaStorageSecretIdentifierLabel},
-			},
-		)
+		target := replicationapi.ReplicationTarget{
+			K8sContextName: dcTemplate.K8sContext,
+			Namespace:      utils.FirstNonEmptyString(dcTemplate.Meta.Namespace, kc.Namespace),
+			TargetPrefix:   kc.SanitizedName() + "-",
+			DropLabels:     []string{medusaApi.MedusaStorageSecretIdentifierLabel},
+		}
+		replicationTargets = appendUniqueReplicationTarget(replicationTargets, target, kc.Namespace)
 	}
 
 	// Replicate the medusa storage secret in the control-plane
-	replicationTargets = append(replicationTargets,
-		replicationapi.ReplicationTarget{
-			K8sContextName: "",
-			Namespace:      kc.Namespace,
-			TargetPrefix:   kc.SanitizedName() + "-",
-			DropLabels:     []string{medusaApi.MedusaStorageSecretIdentifierLabel},
-		},
-	)
+	controlPlaneTarget := replicationapi.ReplicationTarget{
+		K8sContextName: "",
+		Namespace:      kc.Namespace,
+		TargetPrefix:   kc.SanitizedName() + "-",
+		DropLabels:     []string{medusaApi.MedusaStorageSecretIdentifierLabel},
+	}
+	replicationTargets = appendUniqueReplicationTarget(replicationTargets, controlPlaneTarget, kc.Namespace)
 
 	labelSelectors := &metav1.LabelSelector{
 		MatchLabels: map[string]string{
@@ -235,6 +267,22 @@ func generateMedusaReplicatedSecret(kcKey client.ObjectKey, replicationTargets [
 			ReplicationTargets: replicationTargets,
 		},
 	}
+}
+
+func appendUniqueReplicationTarget(
+	targets []replicationapi.ReplicationTarget,
+	target replicationapi.ReplicationTarget,
+	sourceNamespace string,
+) []replicationapi.ReplicationTarget {
+	targetNamespace := replicationapi.ResolveReplicationTargetNamespace(sourceNamespace, target)
+	for _, existing := range targets {
+		if existing.K8sContextName == target.K8sContextName &&
+			replicationapi.ResolveReplicationTargetNamespace(sourceNamespace, existing) == targetNamespace &&
+			existing.TargetPrefix == target.TargetPrefix {
+			return targets
+		}
+	}
+	return append(targets, target)
 }
 
 func createOrUpdateReplicatedSecret(ctx context.Context, targetRepSec *replicationapi.ReplicatedSecret, kc *api.K8ssandraCluster, scheme *runtime.Scheme, c client.Client, logger logr.Logger) error {
@@ -267,9 +315,11 @@ func createOrUpdateReplicatedSecret(ctx context.Context, targetRepSec *replicati
 		// Need to copy the finalizers here; otherwise, they get overwritten and lost. This
 		// will be refactored in https://github.com/k8ssandra/k8ssandra-operator/issues/206
 		finalizers := repSec.Finalizers
-		targetRepSec.DeepCopyInto(repSec)
-		repSec.ResourceVersion = currentResourceVersion
-		repSec.Finalizers = finalizers
+		if requiresDesiredStateUpdate(repSec, targetRepSec) {
+			targetRepSec.DeepCopyInto(repSec)
+			repSec.ResourceVersion = currentResourceVersion
+			repSec.Finalizers = finalizers
+		}
 		return c.Update(ctx, repSec)
 	}
 

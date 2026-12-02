@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	DefaultMedusaPort            = api.DefaultGrpcPort
+	DefaultMedusaPort            = 50051
 	DefaultProbeInitialDelay     = 10
 	DefaultProbeTimeout          = 1
 	DefaultProbePeriod           = 10
@@ -47,12 +47,6 @@ const (
 
 	MedusaClientSecretNameAnnotation = "medusa.k8ssandra.io/grpc-client-secret-name"
 	MedusaGRPCPortAnnotation         = "medusa.k8ssandra.io/grpc-port"
-
-	// MedusaTaskConcurrencyAnnotation sets how many Cassandra pods a purge or prepare_restore MedusaTask runs on at the
-	// same time: TaskConcurrencyAll, TaskConcurrencyRack or TaskConcurrencyPod. It is read from the MedusaTask, copied
-	// from a MedusaBackupSchedule to the purge tasks it creates, and copied from the K8ssandraCluster to the purge
-	// schedules the operator creates.
-	MedusaTaskConcurrencyAnnotation = "medusa.k8ssandra.io/task-concurrency"
 
 	// MedusaPitrHashAnnotation is set on the Cassandra pod template to a hash of spec.medusa.pitr.
 	// Medusa arms commit log archiving at pod start only, so a change to the hash rolls the pods.
@@ -183,14 +177,6 @@ func CreateMedusaIni(kc *k8ss.K8ssandraCluster, dcConfig *cassandra.DatacenterCo
     tls_cert = /etc/certificates/grpc-server-certs/tls.crt
     tls_key = /etc/certificates/grpc-server-certs/tls.key
 	{{- end }}
-
-    [monitoring]
-    prometheus_port = {{ .Spec.Medusa.ServiceProperties.MetricsPortOrDefault }}
-    {{- if .Spec.Medusa.ServiceProperties.MetricsTLSEnabled }}
-    prometheus_tls_cert = /etc/certificates/grpc-server-certs/tls.crt
-    prometheus_tls_key = /etc/certificates/grpc-server-certs/tls.key
-    prometheus_ca_cert = /etc/certificates/grpc-server-certs/ca.crt
-    {{- end }}
     {{- if and .Spec.Medusa.Pitr .Spec.Medusa.Pitr.Enabled }}
 
     [pitr]
@@ -406,11 +392,6 @@ func CreateMedusaMainContainer(dcConfig *cassandra.DatacenterConfig, medusaSpec 
 		{
 			Name:          "grpc",
 			ContainerPort: int32(grpcPort),
-			Protocol:      "TCP",
-		},
-		{
-			Name:          "metrics",
-			ContainerPort: int32(medusaSpec.ServiceProperties.MetricsPortOrDefault()),
 			Protocol:      "TCP",
 		},
 	}

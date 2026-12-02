@@ -88,6 +88,7 @@ func TestReconcileMedusaReplicatedSecret_Create(t *testing.T) {
 	expectedHash := utils.HashNameNamespace(secretRefName, ns)
 	require.NotNil(t, created.Spec.Selector)
 	assert.Equal(t, expectedHash, created.Spec.Selector.MatchLabels[medusaApi.MedusaStorageSecretIdentifierLabel])
+	assert.False(t, replicationapi.HasValidReplicatedSecretSpecHash(created), "production code must not self-stamp")
 }
 
 // TestReconcileMedusaReplicatedSecret_MultiDC verifies that all DCs appear as replication
@@ -149,6 +150,42 @@ func TestReconcileMedusaReplicatedSecret_MultiDC(t *testing.T) {
 	// Control-plane entry is last.
 	assert.Equal(t, "", created.Spec.ReplicationTargets[2].K8sContextName)
 	assert.Equal(t, ns, created.Spec.ReplicationTargets[2].Namespace)
+}
+
+func TestReconcileMedusaReplicatedSecret_DeduplicatesLocalControlPlaneTarget(t *testing.T) {
+	ctx := context.Background()
+	scheme := newMedusaTestScheme()
+	kc := &api.K8ssandraCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "local-cluster",
+			Namespace: "test-ns",
+			UID:       "some-uid",
+		},
+		Spec: api.K8ssandraClusterSpec{
+			Cassandra: &api.CassandraClusterTemplate{
+				Datacenters: []api.CassandraDatacenterTemplate{
+					{Meta: api.EmbeddedObjectMeta{Name: "dc1"}},
+				},
+			},
+			Medusa: &medusaApi.MedusaClusterTemplate{
+				StorageProperties: medusaApi.Storage{
+					StorageSecretRef: corev1.LocalObjectReference{Name: "medusa-secret"},
+				},
+			},
+		},
+	}
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+
+	require.NoError(t, ReconcileMedusaReplicatedSecret(ctx, fakeClient, scheme, kc, logr.Discard()))
+
+	created := &replicationapi.ReplicatedSecret{}
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{
+		Namespace: kc.Namespace,
+		Name:      kc.Name + "-medusa-storage-credentials",
+	}, created))
+	require.Len(t, created.Spec.ReplicationTargets, 1)
+	assert.Empty(t, created.Spec.ReplicationTargets[0].K8sContextName)
+	assert.Equal(t, kc.Namespace, created.Spec.ReplicationTargets[0].Namespace)
 }
 
 // TestReconcileMedusaReplicatedSecret_Update verifies that when the ReplicatedSecret already
@@ -254,7 +291,12 @@ func TestReconcileMedusaReplicatedSecret_NoOpWhenUpToDate(t *testing.T) {
 	first := &replicationapi.ReplicatedSecret{}
 	err = fakeClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: kcName + "-medusa-storage-credentials"}, first)
 	require.NoError(t, err)
-	rvAfterCreate := first.ResourceVersion
+	require.NoError(t, replicationapi.SetReplicatedSecretSpecHash(first))
+	require.NoError(t, fakeClient.Update(ctx, first))
+
+	authorized := &replicationapi.ReplicatedSecret{}
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKey{Namespace: ns, Name: kcName + "-medusa-storage-credentials"}, authorized))
+	rvAfterAuthorization := authorized.ResourceVersion
 
 	// Second call with identical state — should be a no-op.
 	err = ReconcileMedusaReplicatedSecret(ctx, fakeClient, scheme, kc, logr.Discard())
@@ -265,7 +307,7 @@ func TestReconcileMedusaReplicatedSecret_NoOpWhenUpToDate(t *testing.T) {
 	require.NoError(t, err)
 
 	// ResourceVersion must be unchanged — no update was issued.
-	assert.Equal(t, rvAfterCreate, second.ResourceVersion)
+	assert.Equal(t, rvAfterAuthorization, second.ResourceVersion)
 }
 
 // TestGenerateMedusaReplicatedSecret verifies the shape of the generated object.

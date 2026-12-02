@@ -131,4 +131,4 @@ The operator automatically creates a ReplicatedSecret for each K8ssandraCluster.
 There is a superuser secret for each K8ssandraCluster. It can be created and provided by the user; otherwise, the operator generates a default one. 
 The SecretSync controller ensures that the secret is replicated to each of the data plane clusters.
 
-(TODO: Add link to secrets management doc when it's available.)
+ReplicatedSecret admission verifies the caller's local Secret permissions and requires each remote source-to-target namespace route to be explicitly allowed by its ClientConfig. Destination Secrets are bound to the UID of the ReplicatedSecret that created them. See [Secure Secret replication]({{< relref "/tasks/secure/secret-replication" >}}) for configuration and migration guidance.
