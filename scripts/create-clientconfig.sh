@@ -22,7 +22,7 @@ if [[ "$getopt_version" == " --" ]]; then
   exit 1
 fi
 
-OPTS=$(getopt -o h --long src-context:,src-kubeconfig:,dest-context:,dest-kubeconfig:,namespace:,serviceaccount:,output-dir:,help -n 'create-client-config' -- "$@")
+OPTS=$(getopt -o h --long src-context:,src-kubeconfig:,dest-context:,dest-kubeconfig:,namespace:,serviceaccount:,output-dir:,secret-replication-route:,help -n 'create-client-config' -- "$@")
 
 eval set -- "$OPTS"
 
@@ -44,6 +44,8 @@ Options:
                                   Defaults to k8ssandra-operator.
   --output-dir <path>             The directory where generated artifacts are written.
                                   If not specified a temp directory is created.
+  --secret-replication-route <s:t>  Exact source:target namespace route allowed for Secret replication.
+                                  May be specified multiple times.
   --help                          Displays this help message.
 EOF
 }
@@ -55,6 +57,7 @@ dest_kubeconfig=""
 service_account="k8ssandra-operator"
 namespace=""
 output_dir=""
+secret_replication_routes=()
 
 while true; do
   case "$1" in
@@ -65,6 +68,7 @@ while true; do
     --namespace ) namespace="$2"; shift 2 ;;
     --serviceaccount ) service_account="$2"; shift 2 ;;
     --output-dir ) output_dir="$2"; shift 2 ;;
+    --secret-replication-route ) secret_replication_routes+=("$2"); shift 2 ;;
     -h | --help ) help; exit;;
     -- ) shift; break ;;
     * ) break ;;
@@ -157,6 +161,25 @@ kubectl $dest_kubeconfig_opt $dest_context_opt $namespace_opt create secret gene
 clientconfig_name=$(echo "$src_context" | tr '_' '-')
 clientconfig_path="${output_dir}/${clientconfig_name}.yaml"
 echo "Creating ClientConfig $clientconfig_path"
+
+secret_replication_yaml=""
+if [ ${#secret_replication_routes[@]} -gt 0 ]; then
+  secret_replication_yaml=$(
+    printf '%s\n' "  secretReplication:"
+    printf '%s\n' "    namespaceMappings:"
+    for route in "${secret_replication_routes[@]}"; do
+      src="${route%%:*}"
+      dst="${route#*:}"
+      if [ -z "$src" ] || [ -z "$dst" ]; then
+        echo "Invalid --secret-replication-route $route; expected source:target"
+        exit 1
+      fi
+      printf '%s\n' "    - sourceNamespace: $src"
+      printf '%s\n' "      targetNamespace: $dst"
+    done
+  )
+fi
+
 cat > "$clientconfig_path" <<EOF
 apiVersion: config.k8ssandra.io/v1beta1
 kind: ClientConfig
@@ -166,6 +189,7 @@ spec:
   contextName: $src_context
   kubeConfigSecret:
     name: $output_secret
+${secret_replication_yaml}
 EOF
 
 kubectl $dest_kubeconfig_opt $dest_context_opt $namespace_opt apply -f $clientconfig_path

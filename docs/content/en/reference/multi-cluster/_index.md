@@ -99,17 +99,23 @@ The operator stores the remote clients in a cache that persists for the lifetime
 Let's look at an example ClientConfig:
 
 ```yaml
-apiVersion: config.k8ssandra.io/v1alpha1
+apiVersion: config.k8ssandra.io/v1beta1
 kind: ClientConfig
-meta:
+metadata:
   name: kind-k8ssandra-1
 spec:
   contextName: kind-k8ssandra-1
   kubeConfigSecret: 
     name: kind-k8ssandra-1-config
+  secretReplication:
+    namespaceMappings:
+      - sourceNamespace: database-team
+        targetNamespace: database-team
 ```
 
 The `contextName` field is optional. If omitted the operator will look for a kube context having the same name as the ClientConfig.
+
+The optional `secretReplication` policy contains exact namespace routes for ReplicatedSecret. Omitting it denies all Secret replication through this ClientConfig. See [Secure Secret replication]({{< relref "/tasks/secure/secret-replication" >}}) for authorization and migration requirements.
 
 ### Using a ClientConfig
 Suppose we have two additional ClientConfigs similar to the one in the previous example - `kind-k8ssandra-2` and `kind-k8ssandra-3`. We want to create a K8ssandraCluster with three datacenters, one per Kubernetes cluster.

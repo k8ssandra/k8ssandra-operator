@@ -58,6 +58,39 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              secretReplication:
+                description: |-
+                  SecretReplication defines the namespace routes that may receive replicated Secrets through this context.
+                  If omitted or empty, Secret replication to this context is denied.
+                properties:
+                  namespaceMappings:
+                    description: NamespaceMappings contains exact source-to-target
+                      namespace routes. Wildcards are not supported.
+                    items:
+                      description: |-
+                        SecretReplicationNamespaceMapping permits Secret replication from one control-plane namespace to one
+                        namespace in the remote context.
+                      properties:
+                        sourceNamespace:
+                          description: SourceNamespace is the namespace containing
+                            the ReplicatedSecret and source Secrets.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        targetNamespace:
+                          description: TargetNamespace is the namespace that may receive
+                            replicated Secrets.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - sourceNamespace
+                      - targetNamespace
+                      type: object
+                    type: array
+                type: object
             type: object
         type: object
     served: true
@@ -33507,8 +33540,9 @@ spec:
             description: ReplicatedSecretSpec defines the desired state of ReplicatedSecret
             properties:
               replicationTargets:
-                description: TargetContexts indicates the target clusters to which
-                  the secrets are replicated to. If empty, no clusters are targeted
+                description: |-
+                  ReplicationTargets defines at least one meaningful local or remote replication destination.
+                  An omitted target namespace resolves to the ReplicatedSecret namespace.
                 items:
                   properties:
                     addLabels:
@@ -33538,10 +33572,11 @@ spec:
                         as the original secret.
                       type: string
                   type: object
+                minItems: 1
                 type: array
               selector:
-                description: Selector defines which secrets are replicated. If left
-                  empty, all the secrets are replicated
+                description: Selector defines which Secrets are replicated. It must
+                  be explicit and non-empty.
                 properties:
                   matchExpressions:
                     description: matchExpressions is a list of label selector requirements.
@@ -33586,6 +33621,13 @@ spec:
                     type: object
                 type: object
                 x-kubernetes-map-type: atomic
+                x-kubernetes-validations:
+                - message: selector must contain at least one matchLabel or matchExpression
+                  rule: (has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions)
+                    && size(self.matchExpressions) > 0)
+            required:
+            - replicationTargets
+            - selector
             type: object
           status:
             description: ReplicatedSecretStatus defines the observed state of ReplicatedSecret

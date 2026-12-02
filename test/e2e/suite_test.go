@@ -562,9 +562,31 @@ func beforeTest(t *testing.T, f *framework.E2eFramework, opts *e2eTestOpts) erro
 		return err
 	}
 
-	if err := f.DeployK8sClientConfigs(opts.operatorNamespace, kubeconfigFile, kubeconfigFile, controlPlane); err != nil {
+	secretReplicationNamespaces := make([]string, 0, 1+len(opts.additionalNamespaces))
+	if opts.sutNamespace != "" {
+		secretReplicationNamespaces = append(secretReplicationNamespaces, opts.sutNamespace)
+	} else {
+		secretReplicationNamespaces = append(secretReplicationNamespaces, opts.operatorNamespace)
+	}
+	secretReplicationNamespaces = append(secretReplicationNamespaces, opts.additionalNamespaces...)
+
+	includeSecretReplication := opts.initialVersion == nil
+	if err := f.DeployK8sClientConfigs(
+		opts.operatorNamespace,
+		kubeconfigFile,
+		kubeconfigFile,
+		controlPlane,
+		includeSecretReplication,
+		secretReplicationNamespaces...,
+	); err != nil {
 		t.Logf("failed to deploy client configs")
 		return err
+	}
+	if includeSecretReplication {
+		if err := f.AuthorizeSecretReplicationForNamespaces(context.Background(), opts.operatorNamespace, secretReplicationNamespaces...); err != nil {
+			t.Logf("failed to authorize Secret replication for test namespaces: %v", err)
+			return err
+		}
 	}
 
 	// Kill K8ssandraOperator pod to cause restart and load the client configs
@@ -603,6 +625,19 @@ func upgradeToLatest(t *testing.T, ctx context.Context, f *framework.E2eFramewor
 
 	if err := f.DeployK8ssandraOperator(deploymentConfig); err != nil {
 		t.Logf("failed to deploy k8ssandra-operator")
+		return err
+	}
+
+	if err := f.DeployK8sClientConfigs(namespace, kubeconfigFile, kubeconfigFile, controlPlane, true, namespace); err != nil {
+		t.Logf("failed to deploy client configs after upgrade")
+		return err
+	}
+	if err := f.AuthorizeSecretReplicationForNamespaces(ctx, namespace, namespace); err != nil {
+		t.Logf("failed to authorize Secret replication after upgrade: %v", err)
+		return err
+	}
+	if err := f.DeleteK8ssandraOperatorPods(namespace, polling.operatorDeploymentReady.timeout, polling.operatorDeploymentReady.interval); err != nil {
+		t.Logf("failed to restart k8ssandra-operator after upgrade")
 		return err
 	}
 

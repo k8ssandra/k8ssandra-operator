@@ -33,6 +33,34 @@ type ClientConfigSpec struct {
 	// KubeConfigSecret should reference an existing secret; the actual configuration will be read from
 	// this secret's "kubeconfig" key.
 	KubeConfigSecret corev1.LocalObjectReference `json:"kubeConfigSecret,omitempty"`
+
+	// SecretReplication defines the namespace routes that may receive replicated Secrets through this context.
+	// If omitted or empty, Secret replication to this context is denied.
+	// +optional
+	SecretReplication *SecretReplicationPolicy `json:"secretReplication,omitempty"`
+}
+
+// SecretReplicationPolicy contains the exact remote namespace routes allowed for a ClientConfig.
+type SecretReplicationPolicy struct {
+	// NamespaceMappings contains exact source-to-target namespace routes. Wildcards are not supported.
+	// +optional
+	NamespaceMappings []SecretReplicationNamespaceMapping `json:"namespaceMappings,omitempty"`
+}
+
+// SecretReplicationNamespaceMapping permits Secret replication from one control-plane namespace to one
+// namespace in the remote context.
+type SecretReplicationNamespaceMapping struct {
+	// SourceNamespace is the namespace containing the ReplicatedSecret and source Secrets.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	SourceNamespace string `json:"sourceNamespace"`
+
+	// TargetNamespace is the namespace that may receive replicated Secrets.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	TargetNamespace string `json:"targetNamespace"`
 }
 
 //+kubebuilder:object:root=true

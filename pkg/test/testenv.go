@@ -119,6 +119,9 @@ func (e *TestEnv) Start(ctx context.Context, t *testing.T, initReconcilers func(
 	if err = medusaapi.SetupMedusaRestoreJobWebhookWithManager(k8sManager); err != nil {
 		return err
 	}
+	if err = replicationapi.SetupReplicatedSecretWebhookWithManager(k8sManager, clientCache); err != nil {
+		return err
+	}
 
 	go func() {
 		err = k8sManager.Start(ctx)
@@ -178,6 +181,9 @@ type MultiClusterTestEnv struct {
 
 	controlPlane string
 	dataPlanes   []string
+
+	clientCache               *clientcache.ClientCache
+	secretReplicationMappings map[string][]configapi.SecretReplicationNamespaceMapping
 }
 
 func (e *MultiClusterTestEnv) Start(ctx context.Context, t *testing.T, controlPlaneReconcilers func(mgr manager.Manager, clientCache *clientcache.ClientCache, clusters []cluster.Cluster) error, dataPlaneReconcilers func(mgr manager.Manager, clientCache *clientcache.ClientCache, clusters []cluster.Cluster) error) error {
@@ -191,6 +197,7 @@ func (e *MultiClusterTestEnv) Start(ctx context.Context, t *testing.T, controlPl
 
 	e.Clients = make(map[string]client.Client)
 	e.testEnvs = make([]*envtest.Environment, 0)
+	e.secretReplicationMappings = make(map[string][]configapi.SecretReplicationNamespaceMapping)
 	clustersToCreate := e.NumDataPlanes + 1
 	cfgs := make([]*rest.Config, clustersToCreate)
 	clusters := make([]cluster.Cluster, 0, clustersToCreate)
@@ -276,6 +283,7 @@ func (e *MultiClusterTestEnv) Start(ctx context.Context, t *testing.T, controlPl
 	}
 
 	clientCache := clientcache.New(controlPlaneManager.GetClient(), e.Clients[e.controlPlane], scheme.Scheme)
+	e.clientCache = clientCache
 	for ctxName, cli := range e.Clients {
 		clientCache.AddClient(ctxName, cli)
 	}
@@ -296,6 +304,9 @@ func (e *MultiClusterTestEnv) Start(ctx context.Context, t *testing.T, controlPl
 			return err
 		}
 		if err := medusaapi.SetupMedusaRestoreJobWebhookWithManager(mgr); err != nil {
+			return err
+		}
+		if err := replicationapi.SetupReplicatedSecretWebhookWithManager(mgr, clientCache); err != nil {
 			return err
 		}
 
@@ -356,6 +367,11 @@ func (e *MultiClusterTestEnv) ControllerTest(ctx context.Context, test Controlle
 		if err := f.CreateNamespace(namespace); err != nil {
 			t.Fatalf("failed to create namespace %s: %v", namespace, err)
 		}
+		for _, contextName := range e.dataPlanes {
+			if err := e.AllowSecretReplication(contextName, namespace, namespace); err != nil {
+				t.Fatalf("failed to authorize Secret replication for test namespace %s: %v", namespace, err)
+			}
+		}
 
 		if e.BeforeTest != nil {
 			e.BeforeTest(t)
@@ -367,6 +383,31 @@ func (e *MultiClusterTestEnv) ControllerTest(ctx context.Context, test Controlle
 			e.AfterTest(t)
 		}
 	}
+}
+
+func (e *MultiClusterTestEnv) AllowSecretReplication(contextName, sourceNamespace, targetNamespace string) error {
+	remoteClient, found := e.Clients[contextName]
+	if !found {
+		return fmt.Errorf("unknown test context %q", contextName)
+	}
+	if e.clientCache == nil {
+		return fmt.Errorf("test client cache is not initialized")
+	}
+
+	mapping := configapi.SecretReplicationNamespaceMapping{
+		SourceNamespace: sourceNamespace,
+		TargetNamespace: targetNamespace,
+	}
+	mappings := e.secretReplicationMappings[contextName]
+	for _, existing := range mappings {
+		if existing == mapping {
+			return nil
+		}
+	}
+	mappings = append(mappings, mapping)
+	e.secretReplicationMappings[contextName] = mappings
+	e.clientCache.AddClientWithSecretReplicationPolicy(contextName, remoteClient, mappings)
+	return nil
 }
 
 func TestSetup(t *testing.T) context.Context {

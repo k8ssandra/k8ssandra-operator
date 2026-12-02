@@ -130,7 +130,8 @@ CASS_OPERATOR_TAG ?= v1.33.1
 
 .PHONY: manifests
 manifests: controller-gen kustomize ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
-	$(CONTROLLER_GEN) $(CRD_OPTIONS) rbac:roleName=k8ssandra-operator webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) $(CRD_OPTIONS) rbac:roleName=k8ssandra-operator paths="./..." output:crd:artifacts:config=config/crd/bases
+	$(CONTROLLER_GEN) webhook paths="{./apis/k8ssandra/v1alpha1,./apis/medusa/v1alpha1,./apis/replication/v1alpha1,./controllers/secrets-webhook}"
 	KUSTOMIZE=$(KUSTOMIZE) ./scripts/prepare-helm-release.sh
 	KUSTOMIZE=$(KUSTOMIZE) CASS_OPERATOR_REF=$(CASS_OPERATOR_TAG) ./scripts/generate-imageconfig.sh
 
