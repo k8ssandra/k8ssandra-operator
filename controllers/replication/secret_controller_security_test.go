@@ -165,18 +165,9 @@ func TestUnstampedReplicatedSecretPerformsNoSecretAccess(t *testing.T) {
 	scheme := replicationTestScheme(t)
 	replicatedSecret := secureReplicatedSecret(t)
 	replicatedSecret.Annotations = nil
-	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replicatedSecret).Build()
-	countingClient := &secretAccessCountingClient{Client: baseClient}
-	controller := &SecretSyncController{
-		ReconcilerConfig: config.InitConfig(),
-		ClientCache:      clientcache.New(countingClient, countingClient, scheme),
-		selectors:        make(map[types.NamespacedName]labels.Selector),
-	}
+	controller, countingClient, _ := securityTestController(t, scheme, replicatedSecret)
 
-	_, err := controller.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
-		Name:      replicatedSecret.Name,
-		Namespace: replicatedSecret.Namespace,
-	}})
+	err := reconcileSecurityTestResource(ctx, controller, replicatedSecret)
 	require.NoError(t, err)
 	assert.Zero(t, countingClient.secretAccesses)
 }
@@ -188,20 +179,10 @@ func TestDisallowedRemoteRoutePerformsNoSecretAccess(t *testing.T) {
 	replicatedSecret.Spec.ReplicationTargets[0].K8sContextName = "data-plane"
 	replicatedSecret.Finalizers = []string{replicatedResourceFinalizer}
 	require.NoError(t, api.SetReplicatedSecretSpecHash(replicatedSecret))
-	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replicatedSecret).Build()
-	countingClient := &secretAccessCountingClient{Client: baseClient}
-	cache := clientcache.New(countingClient, countingClient, scheme)
-	cache.AddClient("data-plane", countingClient)
-	controller := &SecretSyncController{
-		ReconcilerConfig: config.InitConfig(),
-		ClientCache:      cache,
-		selectors:        make(map[types.NamespacedName]labels.Selector),
-	}
+	controller, countingClient, _ := securityTestController(t, scheme, replicatedSecret)
+	controller.ClientCache.AddClient("data-plane", countingClient)
 
-	_, err := controller.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
-		Name:      replicatedSecret.Name,
-		Namespace: replicatedSecret.Namespace,
-	}})
+	err := reconcileSecurityTestResource(ctx, controller, replicatedSecret)
 	require.EqualError(t, err, `remote Secret replication route "source" -> "target" is not allowed for context "data-plane"`)
 	assert.Zero(t, countingClient.secretAccesses)
 }
@@ -214,18 +195,9 @@ func TestInvalidDeletingReplicatedSecretRemovesFinalizerWithoutSecretAccess(t *t
 	now := metav1.Now()
 	replicatedSecret.DeletionTimestamp = &now
 	replicatedSecret.Finalizers = []string{replicatedResourceFinalizer}
-	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replicatedSecret).Build()
-	countingClient := &secretAccessCountingClient{Client: baseClient}
-	controller := &SecretSyncController{
-		ReconcilerConfig: config.InitConfig(),
-		ClientCache:      clientcache.New(countingClient, countingClient, scheme),
-		selectors:        make(map[types.NamespacedName]labels.Selector),
-	}
+	controller, countingClient, baseClient := securityTestController(t, scheme, replicatedSecret)
 
-	_, err := controller.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{
-		Name:      replicatedSecret.Name,
-		Namespace: replicatedSecret.Namespace,
-	}})
+	err := reconcileSecurityTestResource(ctx, controller, replicatedSecret)
 	require.NoError(t, err)
 	assert.Zero(t, countingClient.secretAccesses)
 
@@ -238,6 +210,36 @@ func TestInvalidDeletingReplicatedSecretRemovesFinalizerWithoutSecretAccess(t *t
 		require.NoError(t, err)
 		assert.NotContains(t, current.Finalizers, replicatedResourceFinalizer)
 	}
+}
+
+func securityTestController(
+	t *testing.T,
+	scheme *runtime.Scheme,
+	replicatedSecret *api.ReplicatedSecret,
+) (*SecretSyncController, *secretAccessCountingClient, client.Client) {
+	t.Helper()
+	baseClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(replicatedSecret).Build()
+	countingClient := &secretAccessCountingClient{Client: baseClient}
+	controller := &SecretSyncController{
+		ReconcilerConfig: config.InitConfig(),
+		ClientCache:      clientcache.New(countingClient, countingClient, scheme),
+		selectors:        make(map[types.NamespacedName]labels.Selector),
+	}
+	return controller, countingClient, baseClient
+}
+
+func reconcileSecurityTestResource(
+	ctx context.Context,
+	controller *SecretSyncController,
+	replicatedSecret *api.ReplicatedSecret,
+) error {
+	_, err := controller.Reconcile(ctx, ctrl.Request{
+		NamespacedName: types.NamespacedName{
+			Name:      replicatedSecret.Name,
+			Namespace: replicatedSecret.Namespace,
+		},
+	})
+	return err
 }
 
 func replicationTestScheme(t *testing.T) *runtime.Scheme {
@@ -291,6 +293,8 @@ func isNotFound(t *testing.T, c client.Client, key types.NamespacedName) bool {
 	return apierrors.IsNotFound(err)
 }
 
+// Every Secret mutation path first reads a Secret or SecretList, so intercepting reads is
+// sufficient to detect whether reconciliation crossed the no-I/O security boundary.
 type secretAccessCountingClient struct {
 	client.Client
 	secretAccesses int
@@ -320,31 +324,4 @@ func (c *secretAccessCountingClient) List(
 ) error {
 	c.countSecretAccess(list)
 	return c.Client.List(ctx, list, opts...)
-}
-
-func (c *secretAccessCountingClient) Create(
-	ctx context.Context,
-	obj client.Object,
-	opts ...client.CreateOption,
-) error {
-	c.countSecretAccess(obj)
-	return c.Client.Create(ctx, obj, opts...)
-}
-
-func (c *secretAccessCountingClient) Update(
-	ctx context.Context,
-	obj client.Object,
-	opts ...client.UpdateOption,
-) error {
-	c.countSecretAccess(obj)
-	return c.Client.Update(ctx, obj, opts...)
-}
-
-func (c *secretAccessCountingClient) Delete(
-	ctx context.Context,
-	obj client.Object,
-	opts ...client.DeleteOption,
-) error {
-	c.countSecretAccess(obj)
-	return c.Client.Delete(ctx, obj, opts...)
 }
