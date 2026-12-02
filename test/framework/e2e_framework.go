@@ -619,15 +619,7 @@ func (f *E2eFramework) AuthorizeSecretReplicationForNamespaces(ctx context.Conte
 				changed = true
 			}
 		}
-		if !changed {
-			continue
-		}
 		specHash := utils.DeepHashString(cc.Spec)
-		if cc.Annotations == nil {
-			cc.Annotations = make(map[string]string)
-		}
-		cc.Annotations[k8ssandraapi.ResourceHashAnnotation] = specHash
-
 		secret := &corev1.Secret{}
 		secretKey := types.NamespacedName{
 			Name:      cc.Spec.KubeConfigSecret.Name,
@@ -636,7 +628,17 @@ func (f *E2eFramework) AuthorizeSecretReplicationForNamespaces(ctx context.Conte
 		if err := f.Client.Get(ctx, secretKey, secret); err != nil {
 			return fmt.Errorf("get kubeconfig Secret for ClientConfig %q: %w", cc.Name, err)
 		}
-		cc.Annotations["k8ssandra.io/secret-hash"] = utils.DeepHashString(secret.Data)
+		secretHash := utils.DeepHashString(secret.Data)
+		if cc.Annotations == nil {
+			cc.Annotations = make(map[string]string)
+		}
+		missingOrStaleHashes := cc.Annotations[k8ssandraapi.ResourceHashAnnotation] != specHash ||
+			cc.Annotations["k8ssandra.io/secret-hash"] != secretHash
+		if !changed && !missingOrStaleHashes {
+			continue
+		}
+		cc.Annotations[k8ssandraapi.ResourceHashAnnotation] = specHash
+		cc.Annotations["k8ssandra.io/secret-hash"] = secretHash
 
 		if err := f.Client.Update(ctx, cc); err != nil {
 			return fmt.Errorf("update ClientConfig %q: %w", cc.Name, err)
@@ -652,6 +654,7 @@ func (f *E2eFramework) AuthorizeSecretReplicationForNamespaces(ctx context.Conte
 
 func (f *E2eFramework) DeployK8sClientConfigs(
 	namespace, srcKubeconfig, destKubeconfig, destContext string,
+	includeSecretReplicationRoutes bool,
 	secretReplicationNamespaces ...string,
 ) error {
 	for _, srcContext := range f.DataPlaneContexts {
@@ -664,11 +667,13 @@ func (f *E2eFramework) DeployK8sClientConfigs(
 			"--dest-context", destContext,
 			"--namespace", namespace,
 		}
-		for _, ns := range secretReplicationNamespaces {
-			if ns == "" {
-				continue
+		if includeSecretReplicationRoutes {
+			for _, ns := range secretReplicationNamespaces {
+				if ns == "" {
+					continue
+				}
+				args = append(args, "--secret-replication-route", ns+":"+ns)
 			}
-			args = append(args, "--secret-replication-route", ns+":"+ns)
 		}
 		cmd := exec.Command(args[0], args[1:]...)
 
