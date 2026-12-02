@@ -19,7 +19,7 @@ Known limitations in Medusa v0.32.0:
 * A restore cannot reliably detect missing archived segments. It can complete with a data gap.
 * The metrics endpoint requires a configured port. The operator configures it and uses port 9500 by default. A metrics port bind failure prevents the Medusa sidecar from starting.
 
-An in-place restore can miss segments if the termination grace period expires before the spool drains. The kubelet can terminate the pod without recording a Medusa hook warning. Repeated PITR restores can replay commitlogs from a discarded timeline until timeline floor support is available.
+An in-place restore can miss segments if the termination grace period expires before the spool drains. Repeated PITR restores can replay commitlogs from a discarded timeline until timeline floor support is available.
 
 ## v1.30.0
 
