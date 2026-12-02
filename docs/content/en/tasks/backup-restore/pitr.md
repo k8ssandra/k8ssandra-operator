@@ -11,7 +11,7 @@ Point-in-time recovery (PITR) restores a Cassandra datacenter from Medusa backup
 
 PITR requires [Medusa v0.32.0](https://github.com/thelastpickle/cassandra-medusa/releases/tag/v0.32.0) or later. Helm and Kustomize installations default to `k8ssandra/medusa:0.32.0`. If your cluster overrides the image with an older tag, update `spec.medusa.containerImage.tag` before enabling PITR. Review the [known limitations](#known-limitations) before using PITR.
 
-Configure Medusa and its storage credentials as described in [Deploying Medusa]({{< relref "_index.md#deploying-medusa" >}}). Run commands in the namespace of the resource they address. In a multi-cluster deployment, edit the `K8ssandraCluster` on the control plane and create restore jobs on the data plane hosting the target `CassandraDatacenter`.
+Configure Medusa and its storage credentials as described in [Deploying Medusa](./_index.md#deploying-medusa). Run commands in the namespace of the resource they address. In a multi-cluster deployment, edit the `K8ssandraCluster` on the control plane and create restore jobs on the data plane hosting the target `CassandraDatacenter`.
 
 ## Enable archiving
 
@@ -67,7 +67,7 @@ Any change to `spec.medusa.pitr` rolls the Cassandra pods, including setting `en
 
 When disabling archiving, a terminating pod can still have the original hook while its Medusa sidecar has already reloaded the disabled configuration. It can use the full previous grace period and leave segments in the spool.
 
-After the pods are ready, [take a backup]({{< relref "_index.md#creating-a-backup" >}}) with PITR enabled. A backup taken before archiving was enabled cannot serve as a PITR base.
+After the pods are ready, [take a backup](./_index.md#creating-a-backup) with PITR enabled. A backup taken before archiving was enabled cannot serve as a PITR base.
 
 ## Check archiving by hand
 
@@ -154,7 +154,7 @@ Look for `CommitLogReplayException` or `CommitLogReadException` naming a damaged
 
 Delete the superseded job if it is still unfinished. Two active restore jobs can issue competing start and stop requests for the same datacenter.
 
-To [restore a base backup]({{< relref "_index.md#restoring-a-backup" >}}) with `backup`, first confirm that the named `MedusaBackup` exists on the target data plane in the restore job's namespace. If it is missing, [sync backups from storage]({{< relref "_index.md#synchronizing-medusabackup-objects-with-a-medusa-storage-backend-s3-gcs-etc" >}}) and wait for the backup object to appear. You can also retry PITR with an earlier `targetTimestamp`. The new job stops the datacenter, interrupting the pod recreation cycle. See the [Medusa replay failure runbook](https://github.com/thelastpickle/cassandra-medusa/blob/v0.32.0/docs/Point-in-Time-Recovery.md#runbook-pitr-replay-failure).
+To [restore a base backup](./_index.md#restoring-a-backup) with `backup`, first confirm that the named `MedusaBackup` exists on the target data plane in the restore job's namespace. If it is missing, [sync backups from storage](./_index.md#synchronizing-medusabackup-objects-with-a-medusa-storage-backend-s3-gcs-etc) and wait for the backup object to appear. You can also retry PITR with an earlier `targetTimestamp`. The new job stops the datacenter, interrupting the pod recreation cycle. See the [Medusa replay failure runbook](https://github.com/thelastpickle/cassandra-medusa/blob/v0.32.0/docs/Point-in-Time-Recovery.md#runbook-pitr-replay-failure).
 
 ## Recover after a failed termination hook
 
@@ -231,6 +231,6 @@ Commitlog archiving copies every mutation to object storage. Deleting a row in C
 2. Run `kubectl get events --field-selector reason=FailedPreStopHook` in the data plane namespace. Check the event's container and read the affected pod's `medusa` log for upload errors.
 3. Check whether the `CassandraDatacenter` is `Ready`. An unset `status.finishTime` with an unready datacenter, warnings with a `DeletingStuckPod` reason or action, and a rising restart count point to a possible replay failure. Check `status.message` for the 60-minute notice.
 4. While the affected pod exists, follow the `server-system-logger` log for `CommitLogReplayException` or a `CommitLogReadException` naming a segment. cass-operator can recreate the pod about a minute after failure.
-5. Follow the [Medusa replay failure runbook](https://github.com/thelastpickle/cassandra-medusa/blob/v0.32.0/docs/Point-in-Time-Recovery.md#runbook-pitr-replay-failure). Save the old job's status and delete it if it is still unfinished. Retry with an earlier `targetTimestamp` or choose a `backup` from `status.restoreMapping.pitr.node_backups`. For backup-only recovery, start with the oldest eligible base backup and confirm it covers every node. Before submitting the job, check that the named `MedusaBackup` exists on the target data plane in the job's namespace. If it is missing, [sync backups from storage]({{< relref "_index.md#synchronizing-medusabackup-objects-with-a-medusa-storage-backend-s3-gcs-etc" >}}) and wait for the backup object to appear.
+5. Follow the [Medusa replay failure runbook](https://github.com/thelastpickle/cassandra-medusa/blob/v0.32.0/docs/Point-in-Time-Recovery.md#runbook-pitr-replay-failure). Save the old job's status and delete it if it is still unfinished. Retry with an earlier `targetTimestamp` or choose a `backup` from `status.restoreMapping.pitr.node_backups`. For backup-only recovery, start with the oldest eligible base backup and confirm it covers every node. Before submitting the job, check that the named `MedusaBackup` exists on the target data plane in the job's namespace. If it is missing, [sync backups from storage](./_index.md#synchronizing-medusabackup-objects-with-a-medusa-storage-backend-s3-gcs-etc) and wait for the backup object to appear.
 
 Report problems in the [k8ssandra-operator issue tracker](https://github.com/k8ssandra/k8ssandra-operator/issues) under the `medusa` and `pitr` labels.

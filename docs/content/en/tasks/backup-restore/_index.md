@@ -10,7 +10,7 @@ Medusa is a Cassandra backup and restore tool. It's packaged with K8ssandra Oper
 
 These instructions use a local `silo` bucket as an example.
 
-To archive commitlogs and restore to a specific timestamp, see [Point-in-time recovery]({{< relref "pitr.md" >}}).
+To archive commitlogs and restore to a specific timestamp, see [Point-in-time recovery](./pitr.md).
 
 ## Supported object storage types for backups
 
