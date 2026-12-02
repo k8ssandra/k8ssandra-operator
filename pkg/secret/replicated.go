@@ -104,8 +104,9 @@ func ReconcileSecret(ctx context.Context, c client.Client, secretName string, kc
 	return nil
 }
 
-// ReconcileReplicatedSecret ensures that the correct replicatedSecret for all managed secrets is created
-func ReconcileReplicatedSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, kc *api.K8ssandraCluster, logger logr.Logger) error {
+// ReplicationTargetsForCluster returns the replication targets the operator would configure
+// on the cluster's primary ReplicatedSecret.
+func ReplicationTargetsForCluster(kc *api.K8ssandraCluster) []replicationapi.ReplicationTarget {
 	replicationTargets := make([]replicationapi.ReplicationTarget, 0, len(kc.Spec.Cassandra.Datacenters))
 	for _, dcTemplate := range kc.Spec.Cassandra.Datacenters {
 		target := replicationapi.ReplicationTarget{
@@ -118,6 +119,12 @@ func ReconcileReplicatedSecret(ctx context.Context, c client.Client, scheme *run
 		}
 		replicationTargets = appendUniqueReplicationTarget(replicationTargets, target, kc.Namespace)
 	}
+	return replicationTargets
+}
+
+// ReconcileReplicatedSecret ensures that the correct replicatedSecret for all managed secrets is created
+func ReconcileReplicatedSecret(ctx context.Context, c client.Client, scheme *runtime.Scheme, kc *api.K8ssandraCluster, logger logr.Logger) error {
+	replicationTargets := ReplicationTargetsForCluster(kc)
 
 	if len(replicationTargets) == 0 {
 		return deleteObsoleteOwnedReplicatedSecret(ctx, c, kc, logger)

@@ -16,24 +16,19 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/rand"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // stopDc tests scenarios that involve stopping a CassandraDatacenter.
-func stopDc(t *testing.T, ctx context.Context, f *framework.Framework, _ string) {
-	t.Run("StopExistingDatacenter", stopDcTest(f, ctx, stopExistingDc))
-	t.Run("AddAndStopDatacenter", stopDcTest(f, ctx, addAndStopDc))
+func stopDc(t *testing.T, ctx context.Context, f *framework.Framework, namespace string) {
+	t.Run("StopExistingDatacenter", stopDcTest(f, ctx, namespace, stopExistingDc))
+	t.Run("AddAndStopDatacenter", stopDcTest(f, ctx, namespace, addAndStopDc))
 }
 
 type stopDcTestFunc func(t *testing.T, f *framework.Framework, ctx context.Context, kc *api.K8ssandraCluster)
 
-func stopDcTest(f *framework.Framework, ctx context.Context, test stopDcTestFunc) func(*testing.T) {
+func stopDcTest(f *framework.Framework, ctx context.Context, namespace string, test stopDcTestFunc) func(*testing.T) {
 	return func(t *testing.T) {
-		namespace := rand.String(9)
-		if err := f.CreateNamespace(namespace); err != nil {
-			t.Fatalf("failed to create namespace %s: %v", namespace, err)
-		}
 		managementApiFactory.SetT(t)
 		managementApiFactory.UseDefaultAdapter()
 		kc := stopDcTestSetup(t, f, ctx, namespace)

@@ -567,6 +567,18 @@ func beforeTest(t *testing.T, f *framework.E2eFramework, opts *e2eTestOpts) erro
 		return err
 	}
 
+	secretReplicationNamespaces := make([]string, 0, 1+len(opts.additionalNamespaces))
+	if opts.sutNamespace != "" {
+		secretReplicationNamespaces = append(secretReplicationNamespaces, opts.sutNamespace)
+	} else {
+		secretReplicationNamespaces = append(secretReplicationNamespaces, opts.operatorNamespace)
+	}
+	secretReplicationNamespaces = append(secretReplicationNamespaces, opts.additionalNamespaces...)
+	if err := f.AuthorizeSecretReplicationForNamespaces(context.Background(), opts.operatorNamespace, secretReplicationNamespaces...); err != nil {
+		t.Logf("failed to authorize Secret replication for test namespaces: %v", err)
+		return err
+	}
+
 	// Kill K8ssandraOperator pod to cause restart and load the client configs
 	if err := f.DeleteK8ssandraOperatorPods(opts.operatorNamespace, polling.operatorDeploymentReady.timeout, polling.operatorDeploymentReady.interval); err != nil {
 		t.Logf("failed to restart k8ssandra-operator")
