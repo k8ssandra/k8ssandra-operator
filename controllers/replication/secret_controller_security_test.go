@@ -296,15 +296,20 @@ type secretAccessCountingClient struct {
 	secretAccesses int
 }
 
+func (c *secretAccessCountingClient) countSecretAccess(obj any) {
+	switch obj.(type) {
+	case *corev1.Secret, *corev1.SecretList:
+		c.secretAccesses++
+	}
+}
+
 func (c *secretAccessCountingClient) Get(
 	ctx context.Context,
 	key client.ObjectKey,
 	obj client.Object,
 	opts ...client.GetOption,
 ) error {
-	if _, isSecret := obj.(*corev1.Secret); isSecret {
-		c.secretAccesses++
-	}
+	c.countSecretAccess(obj)
 	return c.Client.Get(ctx, key, obj, opts...)
 }
 
@@ -313,9 +318,7 @@ func (c *secretAccessCountingClient) List(
 	list client.ObjectList,
 	opts ...client.ListOption,
 ) error {
-	if _, isSecret := list.(*corev1.SecretList); isSecret {
-		c.secretAccesses++
-	}
+	c.countSecretAccess(list)
 	return c.Client.List(ctx, list, opts...)
 }
 
@@ -324,9 +327,7 @@ func (c *secretAccessCountingClient) Create(
 	obj client.Object,
 	opts ...client.CreateOption,
 ) error {
-	if _, isSecret := obj.(*corev1.Secret); isSecret {
-		c.secretAccesses++
-	}
+	c.countSecretAccess(obj)
 	return c.Client.Create(ctx, obj, opts...)
 }
 
@@ -335,9 +336,7 @@ func (c *secretAccessCountingClient) Update(
 	obj client.Object,
 	opts ...client.UpdateOption,
 ) error {
-	if _, isSecret := obj.(*corev1.Secret); isSecret {
-		c.secretAccesses++
-	}
+	c.countSecretAccess(obj)
 	return c.Client.Update(ctx, obj, opts...)
 }
 
@@ -346,8 +345,6 @@ func (c *secretAccessCountingClient) Delete(
 	obj client.Object,
 	opts ...client.DeleteOption,
 ) error {
-	if _, isSecret := obj.(*corev1.Secret); isSecret {
-		c.secretAccesses++
-	}
+	c.countSecretAccess(obj)
 	return c.Client.Delete(ctx, obj, opts...)
 }

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"reflect"
 
 	"github.com/k8ssandra/k8ssandra-operator/pkg/clientcache"
@@ -37,13 +38,15 @@ import (
 const (
 	mutateReplicatedSecretPath   = "/mutate-replication-k8ssandra-io-v1alpha1-replicatedsecret"
 	validateReplicatedSecretPath = "/validate-replication-k8ssandra-io-v1alpha1-replicatedsecret"
+	operatorNamespaceEnvVar      = "OPERATOR_NAMESPACE"
+	serviceAccountNameEnvVar     = "SERVICE_ACCOUNT_NAME"
 )
 
 // +kubebuilder:webhook:path=/mutate-replication-k8ssandra-io-v1alpha1-replicatedsecret,mutating=true,failurePolicy=fail,sideEffects=None,groups=replication.k8ssandra.io,resources=replicatedsecrets,verbs=create;update,versions=v1alpha1,name=mreplicatedsecret.kb.io,admissionReviewVersions=v1
-// +kubebuilder:webhook:path=/validate-replication-k8ssandra-io-v1alpha1-replicatedsecret,mutating=false,failurePolicy=fail,sideEffects=None,groups=replication.k8ssandra.io,resources=replicatedsecrets,verbs=create;update,versions=v1alpha1,name=vreplicatedsecret.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-replication-k8ssandra-io-v1alpha1-replicatedsecret,mutating=false,failurePolicy=fail,sideEffects=None,groups=replication.k8ssandra.io,resources=replicatedsecrets,verbs=create;update;delete,versions=v1alpha1,name=vreplicatedsecret.kb.io,admissionReviewVersions=v1
 
-// SetupReplicatedSecretWebhookWithManager registers admission handlers that authorize and attest
-// every ReplicatedSecret create and update.
+// SetupReplicatedSecretWebhookWithManager registers admission handlers that authorize every
+// ReplicatedSecret create, update, and delete, and attest create and update requests.
 func SetupReplicatedSecretWebhookWithManager(mgr ctrl.Manager, cache *clientcache.ClientCache) error {
 	authorizationClient, err := authorizationclientv1.NewForConfig(mgr.GetConfig())
 	if err != nil {
@@ -55,23 +58,34 @@ func SetupReplicatedSecretWebhookWithManager(mgr ctrl.Manager, cache *clientcach
 		clientCache:          cache,
 	}
 	decoder := admission.NewDecoder(mgr.GetScheme())
+	finalizerBypassUsername := configuredOperatorServiceAccountUsername()
+	newAdmission := func(mutate bool) *webhook.Admission {
+		return &webhook.Admission{Handler: &replicatedSecretAdmissionHandler{
+			decoder:                 decoder,
+			authorizer:              authorizer,
+			mutate:                  mutate,
+			finalizerBypassUsername: finalizerBypassUsername,
+		}}
+	}
 
 	mgr.GetWebhookServer().Register(
 		mutateReplicatedSecretPath,
-		&webhook.Admission{Handler: &replicatedSecretAdmissionHandler{
-			decoder:    decoder,
-			authorizer: authorizer,
-			mutate:     true,
-		}},
+		newAdmission(true),
 	)
 	mgr.GetWebhookServer().Register(
 		validateReplicatedSecretPath,
-		&webhook.Admission{Handler: &replicatedSecretAdmissionHandler{
-			decoder:    decoder,
-			authorizer: authorizer,
-		}},
+		newAdmission(false),
 	)
 	return nil
+}
+
+func configuredOperatorServiceAccountUsername() string {
+	namespace := os.Getenv(operatorNamespaceEnvVar)
+	serviceAccountName := os.Getenv(serviceAccountNameEnvVar)
+	if namespace == "" || serviceAccountName == "" {
+		return ""
+	}
+	return fmt.Sprintf("system:serviceaccount:%s:%s", namespace, serviceAccountName)
 }
 
 type subjectAccessReviewClient interface {
@@ -192,9 +206,10 @@ func convertUserExtra(extra map[string]authenticationv1.ExtraValue) map[string]a
 }
 
 type replicatedSecretAdmissionHandler struct {
-	decoder    admission.Decoder
-	authorizer *replicatedSecretAuthorizer
-	mutate     bool
+	decoder                 admission.Decoder
+	authorizer              *replicatedSecretAuthorizer
+	mutate                  bool
+	finalizerBypassUsername string
 }
 
 var _ admission.Handler = &replicatedSecretAdmissionHandler{}
@@ -203,19 +218,30 @@ func (h *replicatedSecretAdmissionHandler) Handle(
 	ctx context.Context,
 	req admission.Request,
 ) admission.Response {
-	if req.Operation != admissionv1.Create && req.Operation != admissionv1.Update {
-		return admission.Denied("ReplicatedSecret admission only accepts create and update requests")
+	replicatedSecret := &ReplicatedSecret{}
+	switch req.Operation {
+	case admissionv1.Create, admissionv1.Update:
+		if err := h.decoder.Decode(req, replicatedSecret); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+	case admissionv1.Delete:
+		if h.mutate {
+			return admission.Denied("ReplicatedSecret mutation does not accept delete requests")
+		}
+		if err := h.decoder.DecodeRaw(req.OldObject, replicatedSecret); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+	default:
+		return admission.Denied("ReplicatedSecret admission only accepts create, update, and delete requests")
 	}
 
-	replicatedSecret := &ReplicatedSecret{}
-	if err := h.decoder.Decode(req, replicatedSecret); err != nil {
-		return admission.Errored(http.StatusBadRequest, err)
-	}
 	finalizerRemoval, err := h.isFinalizerOnlyRemoval(req, replicatedSecret)
 	if err != nil {
 		return admission.Errored(http.StatusBadRequest, err)
 	}
-	if finalizerRemoval {
+	if finalizerRemoval &&
+		h.finalizerBypassUsername != "" &&
+		req.UserInfo.Username == h.finalizerBypassUsername {
 		return admission.Allowed("allowing finalizer removal during deletion")
 	}
 	if err := ValidateReplicatedSecret(replicatedSecret); err != nil {
@@ -223,6 +249,10 @@ func (h *replicatedSecretAdmissionHandler) Handle(
 	}
 	if err := h.authorizer.authorize(ctx, req.UserInfo, replicatedSecret); err != nil {
 		return admission.Denied(err.Error())
+	}
+
+	if req.Operation == admissionv1.Delete {
+		return admission.Allowed("ReplicatedSecret deletion is authorized")
 	}
 
 	if h.mutate {

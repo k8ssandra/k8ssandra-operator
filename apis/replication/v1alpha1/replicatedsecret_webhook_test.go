@@ -205,7 +205,67 @@ func TestReplicatedSecretAdmissionMutatesAndValidatesSpecHash(t *testing.T) {
 	assert.Contains(t, stale.Result.Message, "authorized spec hash is missing or stale")
 }
 
-func TestReplicatedSecretAdmissionAllowsFinalizerRemovalWithoutAuthorization(t *testing.T) {
+func TestReplicatedSecretAdmissionAuthorizesDelete(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, AddToScheme(scheme))
+	replicatedSecret := replicatedSecretForValidation(
+		&metav1.LabelSelector{MatchLabels: map[string]string{"app": "database"}},
+		ReplicationTarget{Namespace: "target"},
+	)
+	require.NoError(t, SetReplicatedSecretSpecHash(replicatedSecret))
+	raw, err := json.Marshal(replicatedSecret)
+	require.NoError(t, err)
+	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Namespace: "source",
+		Name:      "replication",
+		Operation: admissionv1.Delete,
+		OldObject: runtime.RawExtension{Raw: raw},
+		UserInfo:  authenticationv1.UserInfo{Username: "alice"},
+	}}
+
+	tests := []struct {
+		name        string
+		reviewer    *recordingSubjectAccessReviewer
+		allowed     bool
+		errorString string
+	}{
+		{
+			name:     "allowed",
+			reviewer: &recordingSubjectAccessReviewer{allowed: true},
+			allowed:  true,
+		},
+		{
+			name: "denied without destination delete permission",
+			reviewer: &recordingSubjectAccessReviewer{
+				allowed:          true,
+				deniedAttributes: map[string]string{"delete:target": "RBAC denied"},
+			},
+			errorString: `user "alice" is not authorized to delete Secrets in namespace "target": RBAC denied`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := replicatedSecretAdmissionHandler{
+				decoder: admission.NewDecoder(scheme),
+				authorizer: &replicatedSecretAuthorizer{
+					subjectAccessReviews: tt.reviewer,
+					clientCache:          clientcache.New(nil, nil, scheme),
+				},
+			}
+
+			response := handler.Handle(context.Background(), req)
+
+			assert.Equal(t, tt.allowed, response.Allowed)
+			if tt.errorString != "" {
+				assert.Equal(t, tt.errorString, response.Result.Message)
+			}
+			assert.Contains(t, tt.reviewer.reviewedAttributes(), "delete:target")
+		})
+	}
+}
+
+func TestReplicatedSecretAdmissionRestrictsFinalizerAuthorizationBypass(t *testing.T) {
 	scheme := runtime.NewScheme()
 	require.NoError(t, AddToScheme(scheme))
 	now := metav1.Now()
@@ -233,34 +293,48 @@ func TestReplicatedSecretAdmissionAllowsFinalizerRemovalWithoutAuthorization(t *
 		subjectAccessReviews: &recordingSubjectAccessReviewer{allowed: false},
 		clientCache:          clientcache.New(nil, nil, scheme),
 	}
+	operatorUsername := "system:serviceaccount:operators:k8ssandra-operator"
 
 	for _, mutate := range []bool{true, false} {
 		handler := replicatedSecretAdmissionHandler{
-			decoder:    admission.NewDecoder(scheme),
-			authorizer: authorizer,
-			mutate:     mutate,
+			decoder:                 admission.NewDecoder(scheme),
+			authorizer:              authorizer,
+			mutate:                  mutate,
+			finalizerBypassUsername: operatorUsername,
 		}
 		response := handler.Handle(context.Background(), req)
 		assert.True(t, response.Allowed)
 		assert.Empty(t, response.Patches)
 	}
 
+	req.UserInfo.Username = "alice"
+	response := (&replicatedSecretAdmissionHandler{
+		decoder:                 admission.NewDecoder(scheme),
+		authorizer:              authorizer,
+		finalizerBypassUsername: operatorUsername,
+	}).Handle(context.Background(), req)
+	assert.False(t, response.Allowed)
+	assert.Contains(t, response.Result.Message, `user "alice" is not authorized`)
+
+	req.UserInfo.Username = operatorUsername
 	changed := newObject.DeepCopy()
 	changed.Spec.ReplicationTargets[0].Namespace = "changed"
 	req.Object.Raw, err = json.Marshal(changed)
 	require.NoError(t, err)
-	response := (&replicatedSecretAdmissionHandler{
-		decoder:    admission.NewDecoder(scheme),
-		authorizer: authorizer,
+	response = (&replicatedSecretAdmissionHandler{
+		decoder:                 admission.NewDecoder(scheme),
+		authorizer:              authorizer,
+		finalizerBypassUsername: operatorUsername,
 	}).Handle(context.Background(), req)
 	assert.False(t, response.Allowed)
 }
 
 type recordingSubjectAccessReviewer struct {
-	allowed bool
-	reason  string
-	err     error
-	reviews []*authorizationv1.SubjectAccessReview
+	allowed          bool
+	reason           string
+	err              error
+	deniedAttributes map[string]string
+	reviews          []*authorizationv1.SubjectAccessReview
 }
 
 func (r *recordingSubjectAccessReviewer) Create(
@@ -275,6 +349,12 @@ func (r *recordingSubjectAccessReviewer) Create(
 	response := review.DeepCopy()
 	response.Status.Allowed = r.allowed
 	response.Status.Reason = r.reason
+	attribute := response.Spec.ResourceAttributes
+	attributeKey := fmt.Sprintf("%s:%s", attribute.Verb, attribute.Namespace)
+	if reason, denied := r.deniedAttributes[attributeKey]; denied {
+		response.Status.Allowed = false
+		response.Status.Reason = reason
+	}
 	return response, nil
 }
 

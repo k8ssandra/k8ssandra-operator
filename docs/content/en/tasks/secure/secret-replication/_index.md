@@ -23,6 +23,8 @@ For local-cluster access, the admission caller needs:
 
 The webhook checks these permissions with Kubernetes SubjectAccessReview. A missing identity, denial, or review error rejects the request. The operator ServiceAccount needs cluster-scoped permission to create `subjectaccessreviews`; the Helm and Kustomize installations include a dedicated ClusterRole and ClusterRoleBinding when cluster-scoped resources are enabled.
 
+Create, update, and delete requests are authorized. Delete admission evaluates the stored ReplicatedSecret spec before allowing the controller to clean up destination Secrets. Only the configured operator ServiceAccount can bypass these checks for an update that exclusively removes finalizers during deletion.
+
 Admission records a digest of the authorized spec in the `replication.k8ssandra.io/authorized-spec-hash` annotation. The controller performs no Secret access when that annotation is missing or does not match the current spec.
 
 The Helm chart enables Secret replication only for a control-plane installation that can install cluster-scoped admission and SubjectAccessReview resources. Restricted and data-plane installations leave the SecretSync controller disabled.
@@ -70,4 +72,4 @@ Both values must match before the controller updates or deletes a destination. R
 4. Inspect pre-existing destination Secrets. Copies without the UID annotation are intentionally not adopted or overwritten. Back them up, then either remove them so the controller can create new owned copies, or change the target namespace/prefix. Do not forge the ownership annotation.
 5. Verify the new destination label and UID annotation before removing any backup.
 
-During migration, an unstamped or unauthorized ReplicatedSecret remains inert. If it is deleted, the controller removes its finalizer without accessing destination Secrets.
+During migration, an unstamped or unauthorized ReplicatedSecret remains inert. Its delete request must still pass admission authorization; after deletion starts, the controller removes its finalizer without accessing destination Secrets.

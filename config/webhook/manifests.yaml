@@ -127,6 +127,7 @@ webhooks:
     operations:
     - CREATE
     - UPDATE
+    - DELETE
     resources:
     - replicatedsecrets
   sideEffects: None
