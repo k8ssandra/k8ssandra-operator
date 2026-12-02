@@ -562,11 +562,6 @@ func beforeTest(t *testing.T, f *framework.E2eFramework, opts *e2eTestOpts) erro
 		return err
 	}
 
-	if err := f.DeployK8sClientConfigs(opts.operatorNamespace, kubeconfigFile, kubeconfigFile, controlPlane); err != nil {
-		t.Logf("failed to deploy client configs")
-		return err
-	}
-
 	secretReplicationNamespaces := make([]string, 0, 1+len(opts.additionalNamespaces))
 	if opts.sutNamespace != "" {
 		secretReplicationNamespaces = append(secretReplicationNamespaces, opts.sutNamespace)
@@ -574,6 +569,17 @@ func beforeTest(t *testing.T, f *framework.E2eFramework, opts *e2eTestOpts) erro
 		secretReplicationNamespaces = append(secretReplicationNamespaces, opts.operatorNamespace)
 	}
 	secretReplicationNamespaces = append(secretReplicationNamespaces, opts.additionalNamespaces...)
+
+	if err := f.DeployK8sClientConfigs(
+		opts.operatorNamespace,
+		kubeconfigFile,
+		kubeconfigFile,
+		controlPlane,
+		secretReplicationNamespaces...,
+	); err != nil {
+		t.Logf("failed to deploy client configs")
+		return err
+	}
 	if err := f.AuthorizeSecretReplicationForNamespaces(context.Background(), opts.operatorNamespace, secretReplicationNamespaces...); err != nil {
 		t.Logf("failed to authorize Secret replication for test namespaces: %v", err)
 		return err

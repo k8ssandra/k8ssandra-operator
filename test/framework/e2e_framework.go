@@ -24,6 +24,7 @@ import (
 	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
 	configapi "github.com/k8ssandra/k8ssandra-operator/apis/config/v1beta1"
 	replicationapi "github.com/k8ssandra/k8ssandra-operator/apis/replication/v1alpha1"
+	"github.com/k8ssandra/k8ssandra-operator/pkg/utils"
 	"github.com/k8ssandra/k8ssandra-operator/test/kubectl"
 	"github.com/k8ssandra/k8ssandra-operator/test/kustomize"
 	corev1 "k8s.io/api/core/v1"
@@ -621,6 +622,22 @@ func (f *E2eFramework) AuthorizeSecretReplicationForNamespaces(ctx context.Conte
 		if !changed {
 			continue
 		}
+		specHash := utils.DeepHashString(cc.Spec)
+		if cc.Annotations == nil {
+			cc.Annotations = make(map[string]string)
+		}
+		cc.Annotations[k8ssandraapi.ResourceHashAnnotation] = specHash
+
+		secret := &corev1.Secret{}
+		secretKey := types.NamespacedName{
+			Name:      cc.Spec.KubeConfigSecret.Name,
+			Namespace: cc.Namespace,
+		}
+		if err := f.Client.Get(ctx, secretKey, secret); err != nil {
+			return fmt.Errorf("get kubeconfig Secret for ClientConfig %q: %w", cc.Name, err)
+		}
+		cc.Annotations["k8ssandra.io/secret-hash"] = utils.DeepHashString(secret.Data)
+
 		if err := f.Client.Update(ctx, cc); err != nil {
 			return fmt.Errorf("update ClientConfig %q: %w", cc.Name, err)
 		}
@@ -633,16 +650,27 @@ func (f *E2eFramework) AuthorizeSecretReplicationForNamespaces(ctx context.Conte
 	return nil
 }
 
-func (f *E2eFramework) DeployK8sClientConfigs(namespace, srcKubeconfig, destKubeconfig, destContext string) error {
+func (f *E2eFramework) DeployK8sClientConfigs(
+	namespace, srcKubeconfig, destKubeconfig, destContext string,
+	secretReplicationNamespaces ...string,
+) error {
 	for _, srcContext := range f.DataPlaneContexts {
 		f.logger.Info("Creating ClientConfig", "src-context", srcContext)
-		cmd := exec.Command(
+		args := []string{
 			filepath.Join("..", "..", "scripts", "create-clientconfig.sh"),
 			"--src-kubeconfig", srcKubeconfig,
 			"--dest-kubeconfig", destKubeconfig,
 			"--src-context", srcContext,
 			"--dest-context", destContext,
-			"--namespace", namespace)
+			"--namespace", namespace,
+		}
+		for _, ns := range secretReplicationNamespaces {
+			if ns == "" {
+				continue
+			}
+			args = append(args, "--secret-replication-route", ns+":"+ns)
+		}
+		cmd := exec.Command(args[0], args[1:]...)
 
 		fmt.Println(cmd)
 
