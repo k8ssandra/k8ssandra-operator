@@ -15,7 +15,7 @@ When cutting a new release, update the `unreleased` heading to the tag being gen
 
 ## unreleased
 
-* [CHANGE] Use [Medusa v0.32.0](https://github.com/thelastpickle/cassandra-medusa/releases/tag/v0.32.0) by default in Helm and Kustomize deployments
+* [CHANGE] [#1911](https://github.com/k8ssandra/k8ssandra-operator/issues/1911) Bump cassandra-medusa to 0.32.0
 * [FEATURE] [#1832](https://github.com/k8ssandra/k8ssandra-operator/issues/1832) Add PITR APIs and CRDs
 * [FEATURE] [#1833](https://github.com/k8ssandra/k8ssandra-operator/issues/1833) Pass PITR config to Medusa, update pod's annotation on a PITR config change so we force a restart
 * [FEATURE] [#1838](https://github.com/k8ssandra/k8ssandra-operator/issues/1838) Add a validating webhook for MedusaRestoreJob that requires exactly one of spec.backup and spec.targetTimestamp
