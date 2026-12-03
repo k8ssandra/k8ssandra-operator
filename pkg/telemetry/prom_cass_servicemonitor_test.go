@@ -76,6 +76,10 @@ func Test_NewCassServiceMonitor(t *testing.T) {
 			if err == nil {
 				assert.Len(t, actualSM.Spec.Endpoints, 1)
 				assert.Equal(t, test.wantPort, actualSM.Spec.Endpoints[0].Port)
+				assert.Equal(t, map[string]string{
+					k8ssandraapi.ManagedByLabel:            "cass-operator",
+					k8ssandraapi.K8ssandraClusterNameLabel: "test-cluster-name",
+				}, actualSM.Spec.Selector.MatchLabels)
 			}
 		})
 	}
