@@ -99,6 +99,48 @@ func TestSyncSecretsToTargetRefusesUnownedDestination(t *testing.T) {
 	assert.Equal(t, existing.Data, current.Data)
 }
 
+func TestSyncSecretsToTargetAdoptsSelectorMatchedUnownedSecret(t *testing.T) {
+	ctx := context.Background()
+	scheme := replicationTestScheme(t)
+	replicatedSecret := secureReplicatedSecret(t)
+	existing := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "source-secret",
+			Namespace: "target",
+			Labels:    map[string]string{"app": "database"},
+		},
+		Data: map[string][]byte{"key": []byte("value")},
+	}
+	targetClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(existing).Build()
+	controller := &SecretSyncController{}
+	source := corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "source-secret",
+			Namespace: "source",
+			Labels:    map[string]string{"app": "database"},
+			Annotations: map[string]string{
+				coreapi.ResourceHashAnnotation: utils.DeepHashString(map[string][]byte{"key": []byte("value")}),
+			},
+		},
+		Data: map[string][]byte{"key": []byte("value")},
+	}
+
+	err := controller.syncSecretsToTarget(
+		ctx,
+		[]corev1.Secret{source},
+		replicatedSecret,
+		api.ReplicationTarget{Namespace: "target"},
+		targetClient,
+		logr.Discard(),
+	)
+	require.NoError(t, err)
+
+	adopted := &corev1.Secret{}
+	require.NoError(t, targetClient.Get(ctx, types.NamespacedName{Name: existing.Name, Namespace: existing.Namespace}, adopted))
+	assert.Equal(t, replicatedSecretLabel(replicatedSecret.Namespace, replicatedSecret.Name), adopted.Labels[coreapi.ReplicatedSecretLabel])
+	assert.Equal(t, string(replicatedSecret.UID), adopted.Annotations[api.ReplicatedSecretOwnerUIDAnnotation])
+}
+
 func TestSyncSecretsToTargetRefusesDestinationFromPreviousReplicatedSecretUID(t *testing.T) {
 	ctx := context.Background()
 	scheme := replicationTestScheme(t)

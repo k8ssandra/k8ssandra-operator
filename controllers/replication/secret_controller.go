@@ -295,13 +295,36 @@ func (s *SecretSyncController) syncSecretsToTarget(ctx context.Context, secrets 
 		}
 
 		if !destinationOwnedBy(fetchedSecret, rsec) {
-			return fmt.Errorf(
-				"refusing to overwrite Secret %s/%s not owned by ReplicatedSecret %s/%s",
-				fetchedSecret.Namespace,
+			if destinationClaimsOtherReplicatedSecret(fetchedSecret, rsec) ||
+				!destinationMatchesReplicationSelector(fetchedSecret, rsec) {
+				return fmt.Errorf(
+					"refusing to overwrite Secret %s/%s not owned by ReplicatedSecret %s/%s",
+					fetchedSecret.Namespace,
+					fetchedSecret.Name,
+					rsec.Namespace,
+					rsec.Name,
+				)
+			}
+			logger.Info(
+				"Adopting existing selector-matched secret in target cluster",
+				"Secret",
 				fetchedSecret.Name,
-				rsec.Namespace,
-				rsec.Name,
+				"TargetContext",
+				target,
 			)
+			if fetchedSecret.Immutable != nil && *fetchedSecret.Immutable {
+				err := fmt.Errorf("target secret is immutable")
+				logger.Error(err, "Failed to adopt target secret", "Secret", fetchedSecret.Name, "TargetContext", target)
+				return err
+			}
+			syncSecrets(sec, fetchedSecret, target, rsec.Namespace, rsec.Name, rsec.UID)
+			copiedSecret := fetchedSecret.DeepCopy()
+			copiedSecret.Name = getPrefixedSecretName(target.TargetPrefix, sec.Name)
+			if err = remoteClient.Update(ctx, copiedSecret); err != nil {
+				logger.Error(err, "Failed to adopt target secret", "Secret", fetchedSecret.Name, "TargetContext", target)
+				return err
+			}
+			continue
 		}
 
 		if fetchedSecret.Immutable != nil && *fetchedSecret.Immutable {
@@ -479,6 +502,29 @@ func destinationOwnedBy(destination *corev1.Secret, replicatedSecret *api.Replic
 		destination.Labels[coreapi.ReplicatedSecretLabel] ==
 			replicatedSecretLabel(replicatedSecret.Namespace, replicatedSecret.Name) &&
 		destination.Annotations[api.ReplicatedSecretOwnerUIDAnnotation] == string(replicatedSecret.UID)
+}
+
+func destinationMatchesReplicationSelector(destination *corev1.Secret, replicatedSecret *api.ReplicatedSecret) bool {
+	if replicatedSecret.Spec.Selector == nil {
+		return false
+	}
+	selector, err := metav1.LabelSelectorAsSelector(replicatedSecret.Spec.Selector)
+	if err != nil {
+		return false
+	}
+	return selector.Matches(labels.Set(destination.Labels))
+}
+
+func destinationClaimsOtherReplicatedSecret(destination *corev1.Secret, replicatedSecret *api.ReplicatedSecret) bool {
+	expectedLabel := replicatedSecretLabel(replicatedSecret.Namespace, replicatedSecret.Name)
+	if existingLabel, found := destination.Labels[coreapi.ReplicatedSecretLabel]; found && existingLabel != "" && existingLabel != expectedLabel {
+		return true
+	}
+	if ownerUID, found := destination.Annotations[api.ReplicatedSecretOwnerUIDAnnotation]; found &&
+		ownerUID != "" && ownerUID != string(replicatedSecret.UID) {
+		return true
+	}
+	return false
 }
 
 func (s *SecretSyncController) verifyHashAnnotation(ctx context.Context, sec *corev1.Secret) error {
