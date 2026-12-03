@@ -633,9 +633,11 @@ Two things in the Cassandra pod template depend on `spec.medusa.pitr`. Both are 
 
 #### 4.8.1 Pod restart on a `pitr` change
 
-Archiving is armed at pod start only. The initContainer writes `archive_command` into `commitlog_archiving.properties` when `pitr.enabled` is true (Medusa spec §4.8), Cassandra reads that file once when its commit log starts, and Medusa starts its archiver thread in `Server.serve()`. The operator writes only the `medusa.ini` ConfigMap, and nothing restarts the pods when a ConfigMap changes. So a change to `spec.medusa.pitr` on a running cluster would otherwise take effect only at the next unrelated restart, and until then the pod archives nothing.
+Cassandra arms commitlog archiving at pod startup. The Medusa init container writes `archive_command` into `commitlog_archiving.properties` when its configuration enables PITR (Medusa spec §4.8). Cassandra reads that file once when its commit log starts, and the Medusa sidecar starts its archiver thread in `Server.serve()`.
 
-To close this, `UpdateMedusaInitContainer` in `pkg/medusa/reconcile.go` sets the pod template annotation `k8ssandra.io/medusa-pitr-hash` to a hash of `spec.medusa.pitr`, with the hash function `annotations.AddHashAnnotation` uses, and only when `spec.medusa.pitr` is non-nil. A changed annotation changes the `CassandraDatacenter` pod template, and cass-operator rolls the pods as it does for any template change. A cluster without `pitr` gets no annotation, so G2 holds. Removing the `pitr` block removes the annotation, which also rolls the pods and disarms archiving. The first enablement usually comes with a Medusa image bump, which rolls the pods anyway; the annotation makes the later toggles behave the same. The hook and grace period of §4.8.2 also change the template, but the annotation is the rule the user can count on: any change to the block rolls the pods.
+`UpdateMedusaInitContainer` in `pkg/medusa/reconcile.go` sets the pod template annotation `k8ssandra.io/medusa-pitr-hash` to a hash of `spec.medusa.pitr` when the block is present. Changing the block updates the hash, and removing it clears the annotation. Either change updates the `CassandraDatacenter` pod template and triggers a roll by cass-operator. PITR-disabled pods use the standard ConfigMap mount. With the block absent, the pod template has no PITR annotation (G2, SC10).
+
+The `<cluster>-medusa` ConfigMap stores the disabled configuration under `medusa.ini` and stores the enabled configuration under `medusa-pitr.ini` when PITR is enabled. The PITR-enabled pod template projects `medusa-pitr.ini` to `/etc/medusa/medusa.ini` for both the Medusa init container and sidecar. When PITR is disabled or removed, the operator retains the contents of `medusa-pitr.ini` so old pods can keep uploading while their `preStop` hooks wait for the spool to empty (§4.8.2). Replacement pods read the disabled `medusa.ini` from the same ConfigMap.
 
 #### 4.8.2 Final upload before a pod stops
 
@@ -906,7 +908,7 @@ The first design of the final upload (§4.7.5) was a gate in the restore reconci
 
 **Integration tests:**
 1. Create a `K8ssandraCluster` without `pitr`. Take a backup. Then set `pitr.enabled: true` and wait for the rolling restart it triggers (§4.8.1).
-2. Verify `medusa.ini` ConfigMap contains `[pitr]` section. Take a backup. It is the first PITR-enabled backup and the base for steps 6 to 10; the step 1 backup has no snapshot-time marker (§4.10 item 1).
+2. Verify that `/etc/medusa/medusa.ini` inside each ready pod's `medusa` container contains the `[pitr]` section and the configured `commitlog_archive_interval_seconds`. Take a backup. It is the first PITR-enabled backup and the base for steps 6 to 10. The step 1 backup has no snapshot-time marker (§4.10 item 1).
 3. Run workload; wait until the archiver has uploaded segments on all nodes: poll until the bucket has at least one object under each node's `commitlogs/` prefix (Medusa spec §4.11) and no file in any pod's spool directory is older than two intervals. Do not wait for an empty spool: it is empty only between ticks on an idle node, and under load it drains continuously (Medusa spec §6.1). Also verify that every `medusa` container has the `preStop` hook and that the pods' `terminationGracePeriodSeconds` is `120 + 2 × interval` (W1 exit condition).
 4. Record `targetTimestamp` mid-workload.
 5. After `targetTimestamp`, write a distinct set of rows (and delete some pre-target rows).
