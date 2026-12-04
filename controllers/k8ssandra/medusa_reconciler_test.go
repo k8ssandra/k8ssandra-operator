@@ -22,7 +22,6 @@ import (
 	k8ssandrameta "github.com/k8ssandra/k8ssandra-operator/pkg/meta"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/utils"
 	"github.com/k8ssandra/k8ssandra-operator/test/framework"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -821,11 +820,9 @@ func medusaConfigurationChangeTriggersReconcile(t *testing.T, ctx context.Contex
 	verifyConfigMap(require, ctx, f, namespace, prefixFromClusterSpec, updatedTransfers, keyFilePresent)
 }
 
-// pitrChangeRollsPods checks that a change to spec.medusa.pitr changes the pod template of the
-// CassandraDatacenter. cass-operator, which is not part of envtest, rolls the pods on such a change.
+// pitrChangeRollsPods checks the Medusa ConfigMap and Cassandra pod template across PITR changes.
+// cass-operator rolls the pods from the updated template outside envtest.
 func pitrChangeRollsPods(t *testing.T, ctx context.Context, f *framework.Framework, namespace string) {
-	require := require.New(t)
-
 	kc := &api.K8ssandraCluster{
 		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: k8ssandraClusterName},
 		Spec: api.K8ssandraClusterSpec{
@@ -836,53 +833,103 @@ func pitrChangeRollsPods(t *testing.T, ctx context.Context, f *framework.Framewo
 			Medusa: medusaTemplateWithoutConfigRef(),
 		},
 	}
-	require.NoError(f.Client.Create(ctx, kc), "failed to create K8ssandraCluster")
+	require.NoError(t, f.Client.Create(ctx, kc), "failed to create K8ssandraCluster")
 	verifyReplicatedSecretReconciled(ctx, t, f, kc)
 
-	dcKey := framework.ClusterKey{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "dc1"}, K8sContext: f.DataPlaneContexts[0]}
-	require.Eventually(f.DatacenterExists(ctx, dcKey), timeout, interval)
-
-	// podHash returns the pod template annotation and whether it is set.
-	podHash := func() (string, bool) {
-		dc := &cassdcapi.CassandraDatacenter{}
-		if err := f.Get(ctx, dcKey, dc); err != nil || dc.Spec.PodTemplateSpec == nil {
-			return "", false
-		}
-		hash, found := dc.Spec.PodTemplateSpec.Annotations[medusa.MedusaPitrHashAnnotation]
-		return hash, found
-	}
-	setPitr := func(pitr *medusaapi.PitrConfig) {
-		require.NoError(f.PatchK8ssandraCluster(ctx, client.ObjectKey{Namespace: namespace, Name: k8ssandraClusterName}, func(kc *api.K8ssandraCluster) {
+	dcKey := framework.NewClusterKey(f.DataPlaneContexts[0], namespace, "dc1")
+	configMapKey := framework.NewClusterKey(dcKey.K8sContext, namespace, kc.Name+"-medusa")
+	setPitr := func(pitr *medusaapi.PitrConfig, bucket string) {
+		t.Helper()
+		require.NoError(t, f.PatchK8ssandraCluster(ctx, client.ObjectKeyFromObject(kc), func(kc *api.K8ssandraCluster) {
 			kc.Spec.Medusa.Pitr = pitr
+			kc.Spec.Medusa.StorageProperties.BucketName = bucket
 		}))
 	}
-	// waitForHash waits for a hash that differs from previous.
-	waitForHash := func(previous string) {
-		require.Eventually(func() bool {
-			h, found := podHash()
-			return found && h != previous
-		}, timeout, interval, "pod template hash did not change")
+	waitForPitr := func(pitr *medusaapi.PitrConfig) *corev1.ConfigMap {
+		t.Helper()
+		var configMap *corev1.ConfigMap
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			dc := &cassdcapi.CassandraDatacenter{}
+			require.NoError(c, f.Get(ctx, dcKey, dc))
+			template := dc.Spec.PodTemplateSpec
+			require.NotNil(c, template)
+			if pitr == nil {
+				require.NotContains(c, template.Annotations, medusa.MedusaPitrHashAnnotation)
+			} else {
+				require.Equal(c, utils.DeepHashString(pitr), template.Annotations[medusa.MedusaPitrHashAnnotation])
+			}
+
+			index, found := cassandra.FindVolume(template, configMapKey.Name)
+			require.True(c, found, "Medusa config volume missing")
+			source := template.Spec.Volumes[index].ConfigMap
+			require.NotNil(c, source)
+			require.Equal(c, configMapKey.Name, source.Name)
+			if pitr != nil && pitr.Enabled {
+				require.Equal(c, []corev1.KeyToPath{{Key: medusa.MedusaPitrConfigKey, Path: "medusa.ini"}}, source.Items)
+			} else {
+				require.Empty(c, source.Items)
+			}
+
+			configMap = &corev1.ConfigMap{}
+			require.NoError(c, f.Get(ctx, configMapKey, configMap))
+			require.NotEmpty(c, configMap.Data["medusa.ini"])
+			require.NotContains(c, configMap.Data["medusa.ini"], "[pitr]")
+		}, timeout, interval)
+		return configMap
+	}
+	verifyDisabledConfig := func(disabled, enabled *corev1.ConfigMap, bucket string) {
+		t.Helper()
+		require.Contains(t, disabled.Data["medusa.ini"], "bucket_name = "+bucket)
+		require.Equal(t, enabled.Data[medusa.MedusaPitrConfigKey], disabled.Data[medusa.MedusaPitrConfigKey])
 	}
 
-	t.Log("pitr unset: no annotation")
-	_, found := podHash()
-	require.False(found, "pod template must not carry the pitr hash when pitr is unset")
+	t.Log("PITR unset uses the default config without a PITR key")
+	initial := waitForPitr(nil)
+	require.NotContains(t, initial.Data, medusa.MedusaPitrConfigKey)
 
-	t.Log("enable pitr: annotation appears")
-	setPitr(&medusaapi.PitrConfig{Enabled: true, ArchiveIntervalSeconds: ptr.To(30)})
-	waitForHash("")
-	first, _ := podHash()
+	t.Log("Enabling PITR projects the enabled config and leaves the default config intact")
+	originalBucket := kc.Spec.Medusa.StorageProperties.BucketName
+	pitr := &medusaapi.PitrConfig{Enabled: true, ArchiveIntervalSeconds: ptr.To(30)}
+	setPitr(pitr, originalBucket)
+	enabled := waitForPitr(pitr)
+	require.Equal(t, initial.Data["medusa.ini"], enabled.Data["medusa.ini"])
+	require.Contains(t, enabled.Data[medusa.MedusaPitrConfigKey], "[pitr]")
+	require.Contains(t, enabled.Data[medusa.MedusaPitrConfigKey], "commitlog_archive_interval_seconds = 30")
 
-	t.Log("change archiveIntervalSeconds: annotation changes")
-	setPitr(&medusaapi.PitrConfig{Enabled: true, ArchiveIntervalSeconds: ptr.To(60)})
-	waitForHash(first)
+	t.Log("Changing the archive interval updates the annotation and the enabled config")
+	pitr.ArchiveIntervalSeconds = ptr.To(60)
+	setPitr(pitr, originalBucket)
+	enabled = waitForPitr(pitr)
+	require.Contains(t, enabled.Data[medusa.MedusaPitrConfigKey], "commitlog_archive_interval_seconds = 60")
 
-	t.Log("remove pitr: annotation disappears")
-	setPitr(nil)
-	require.Eventually(func() bool {
-		_, found := podHash()
-		return !found
-	}, timeout, interval, "pod template hash was not removed")
+	t.Log("Disabling PITR while changing the bucket preserves the enabled config for old pods")
+	disabledPitr := &medusaapi.PitrConfig{Enabled: false}
+	setPitr(disabledPitr, "updated-bucket")
+	verifyDisabledConfig(waitForPitr(disabledPitr), enabled, "updated-bucket")
+
+	t.Log("Re-enabling PITR renders the enabled config with the updated bucket")
+	setPitr(pitr, "updated-bucket")
+	enabled = waitForPitr(pitr)
+	require.Contains(t, enabled.Data[medusa.MedusaPitrConfigKey], "bucket_name = updated-bucket")
+
+	t.Log("Removing PITR while changing the bucket also preserves the enabled config")
+	setPitr(nil, "replacement-bucket")
+	removed := waitForPitr(nil)
+	verifyDisabledConfig(removed, enabled, "replacement-bucket")
+
+	t.Log("Reconciling an equivalent disabled config leaves the ConfigMap untouched")
+	setPitr(disabledPitr, "replacement-bucket")
+	require.Equal(t, removed.ResourceVersion, waitForPitr(disabledPitr).ResourceVersion)
+
+	configMaps := &corev1.ConfigMapList{}
+	require.NoError(t, f.List(ctx, configMapKey, configMaps))
+	var medusaConfigMapNames []string
+	for _, configMap := range configMaps.Items {
+		if strings.HasPrefix(configMap.Name, configMapKey.Name) {
+			medusaConfigMapNames = append(medusaConfigMapNames, configMap.Name)
+		}
+	}
+	require.Equal(t, []string{configMapKey.Name}, medusaConfigMapNames)
 }
 
 func TestReconcileMedusaConfigMapRequeuesOnAlreadyExists(t *testing.T) {
@@ -904,76 +951,6 @@ func TestReconcileMedusaConfigMapRequeuesOnAlreadyExists(t *testing.T) {
 	ctrlResult, err := res.Output()
 	require.NoError(t, err)
 	require.Equal(t, r.DefaultDelay, ctrlResult.RequeueAfter)
-}
-
-func TestPitrDisableKeepsTerminatingPodsConfig(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		disabled *medusaapi.PitrConfig
-	}{
-		{name: "disable PITR", disabled: &medusaapi.PitrConfig{Enabled: false}},
-		{name: "remove PITR"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			kc := &api.K8ssandraCluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
-				Spec: api.K8ssandraClusterSpec{
-					Cassandra: &api.CassandraClusterTemplate{},
-					Medusa:    medusaTemplateWithoutConfigRef(),
-				},
-			}
-			scheme := runtime.NewScheme()
-			require.NoError(t, corev1.AddToScheme(scheme))
-			require.NoError(t, batchv1.AddToScheme(scheme))
-			dataPlane := fake.NewClientBuilder().WithScheme(scheme).Build()
-			r := &K8ssandraClusterReconciler{
-				Client:           dataPlane,
-				ReconcilerConfig: &config.ReconcilerConfig{},
-				ImageRegistry:    getTestImageRegistry(),
-			}
-
-			reconcile := func() (*corev1.ConfigMap, []corev1.KeyToPath) {
-				t.Helper()
-				dc := &cassandra.DatacenterConfig{}
-				res := r.reconcileMedusa(ctx, kc, dc, dataPlane, logr.Discard())
-				require.NoError(t, res.GetError())
-				require.False(t, res.Completed())
-				index, found := cassandra.FindVolume(&dc.PodTemplateSpec, "test-medusa")
-				require.True(t, found)
-				source := dc.PodTemplateSpec.Spec.Volumes[index].ConfigMap
-				require.NotNil(t, source)
-				require.Equal(t, "test-medusa", source.Name)
-				config := &corev1.ConfigMap{}
-				require.NoError(t, dataPlane.Get(ctx, client.ObjectKey{Namespace: kc.Namespace, Name: source.Name}, config))
-				return config, source.Items
-			}
-
-			initialConfig, initialItems := reconcile()
-			require.Empty(t, initialItems)
-			require.NotContains(t, initialConfig.Data, medusa.MedusaPitrConfigKey)
-
-			kc.Spec.Medusa.Pitr = &medusaapi.PitrConfig{Enabled: true, ArchiveIntervalSeconds: ptr.To(10)}
-			enabledConfig, enabledItems := reconcile()
-			require.Equal(t, []corev1.KeyToPath{{Key: medusa.MedusaPitrConfigKey, Path: "medusa.ini"}}, enabledItems)
-			require.Equal(t, initialConfig.Data["medusa.ini"], enabledConfig.Data["medusa.ini"])
-			require.Contains(t, enabledConfig.Data[medusa.MedusaPitrConfigKey], "[pitr]")
-
-			kc.Spec.Medusa.Pitr = tc.disabled
-			kc.Spec.Medusa.StorageProperties.BucketName = "updated-bucket"
-			disabledConfig, disabledItems := reconcile()
-			require.Empty(t, disabledItems)
-			require.Contains(t, disabledConfig.Data["medusa.ini"], "bucket_name = updated-bucket")
-			require.NotContains(t, disabledConfig.Data["medusa.ini"], "[pitr]")
-			require.Equal(t, enabledConfig.Data[medusa.MedusaPitrConfigKey], disabledConfig.Data[medusa.MedusaPitrConfigKey])
-
-			reconciledConfig, _ := reconcile()
-			require.Equal(t, disabledConfig.ResourceVersion, reconciledConfig.ResourceVersion)
-			configMaps := &corev1.ConfigMapList{}
-			require.NoError(t, dataPlane.List(ctx, configMaps, client.InNamespace(kc.Namespace)))
-			require.Len(t, configMaps.Items, 1)
-		})
-	}
 }
 
 func TestPurgeScheduleCopiesConcurrencyAnnotation(t *testing.T) {
