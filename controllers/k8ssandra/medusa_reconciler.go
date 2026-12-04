@@ -250,6 +250,9 @@ func (r *K8ssandraClusterReconciler) reconcileMedusaConfigMap(
 		current.SetAnnotations(desiredConfigMap.Annotations)
 		return nil
 	})
+	if errors.IsAlreadyExists(err) {
+		return result.RequeueSoon(r.DefaultDelay)
+	}
 	if err != nil {
 		return result.Error(err)
 	}

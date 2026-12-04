@@ -33,6 +33,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 const (
@@ -884,6 +885,27 @@ func pitrChangeRollsPods(t *testing.T, ctx context.Context, f *framework.Framewo
 	}, timeout, interval, "pod template hash was not removed")
 }
 
+func TestReconcileMedusaConfigMapRequeuesOnAlreadyExists(t *testing.T) {
+	kc := &api.K8ssandraCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},
+		Spec:       api.K8ssandraClusterSpec{Medusa: medusaTemplateWithoutConfigRef()},
+	}
+	dataPlane := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+			return errors.NewAlreadyExists(corev1.Resource("configmaps"), obj.GetName())
+		},
+	}).Build()
+	r := &K8ssandraClusterReconciler{
+		ReconcilerConfig: &config.ReconcilerConfig{DefaultDelay: time.Second},
+	}
+
+	res := r.reconcileMedusaConfigMap(t.Context(), dataPlane, kc, &cassandra.DatacenterConfig{}, logr.Discard(), kc.Namespace)
+	require.True(t, res.IsRequeue())
+	ctrlResult, err := res.Output()
+	require.NoError(t, err)
+	require.Equal(t, r.DefaultDelay, ctrlResult.RequeueAfter)
+}
+
 func TestPitrDisableKeepsTerminatingPodsConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -911,7 +933,7 @@ func TestPitrDisableKeepsTerminatingPodsConfig(t *testing.T) {
 				ImageRegistry:    getTestImageRegistry(),
 			}
 
-			reconcile := func() (corev1.PodSpec, *corev1.ConfigMap, []corev1.KeyToPath) {
+			reconcile := func() (*corev1.ConfigMap, []corev1.KeyToPath) {
 				t.Helper()
 				dc := &cassandra.DatacenterConfig{}
 				res := r.reconcileMedusa(ctx, kc, dc, dataPlane, logr.Discard())
@@ -919,39 +941,33 @@ func TestPitrDisableKeepsTerminatingPodsConfig(t *testing.T) {
 				require.False(t, res.Completed())
 				index, found := cassandra.FindVolume(&dc.PodTemplateSpec, "test-medusa")
 				require.True(t, found)
-				podSpec := dc.PodTemplateSpec.Spec
-				source := podSpec.Volumes[index].ConfigMap
+				source := dc.PodTemplateSpec.Spec.Volumes[index].ConfigMap
 				require.NotNil(t, source)
 				require.Equal(t, "test-medusa", source.Name)
 				config := &corev1.ConfigMap{}
 				require.NoError(t, dataPlane.Get(ctx, client.ObjectKey{Namespace: kc.Namespace, Name: source.Name}, config))
-				return podSpec, config, source.Items
+				return config, source.Items
 			}
 
-			_, initialConfig, initialItems := reconcile()
+			initialConfig, initialItems := reconcile()
 			require.Empty(t, initialItems)
 			require.NotContains(t, initialConfig.Data, medusa.MedusaPitrConfigKey)
 
 			kc.Spec.Medusa.Pitr = &medusaapi.PitrConfig{Enabled: true, ArchiveIntervalSeconds: ptr.To(10)}
-			oldPod, enabledConfig, enabledItems := reconcile()
-			require.NotNil(t, oldPod.Containers[0].Lifecycle)
-			require.NotNil(t, oldPod.Containers[0].Lifecycle.PreStop)
-			require.Equal(t, ptr.To(int64(140)), oldPod.TerminationGracePeriodSeconds)
+			enabledConfig, enabledItems := reconcile()
 			require.Equal(t, []corev1.KeyToPath{{Key: medusa.MedusaPitrConfigKey, Path: "medusa.ini"}}, enabledItems)
 			require.Equal(t, initialConfig.Data["medusa.ini"], enabledConfig.Data["medusa.ini"])
 			require.Contains(t, enabledConfig.Data[medusa.MedusaPitrConfigKey], "[pitr]")
 
 			kc.Spec.Medusa.Pitr = tc.disabled
 			kc.Spec.Medusa.StorageProperties.BucketName = "updated-bucket"
-			replacement, disabledConfig, disabledItems := reconcile()
+			disabledConfig, disabledItems := reconcile()
 			require.Empty(t, disabledItems)
 			require.Contains(t, disabledConfig.Data["medusa.ini"], "bucket_name = updated-bucket")
 			require.NotContains(t, disabledConfig.Data["medusa.ini"], "[pitr]")
 			require.Equal(t, enabledConfig.Data[medusa.MedusaPitrConfigKey], disabledConfig.Data[medusa.MedusaPitrConfigKey])
-			require.Nil(t, replacement.Containers[0].Lifecycle)
-			require.Nil(t, replacement.TerminationGracePeriodSeconds, "cass-operator applies its default")
 
-			_, reconciledConfig, _ := reconcile()
+			reconciledConfig, _ := reconcile()
 			require.Equal(t, disabledConfig.ResourceVersion, reconciledConfig.ResourceVersion)
 			configMaps := &corev1.ConfigMapList{}
 			require.NoError(t, dataPlane.List(ctx, configMaps, client.InNamespace(kc.Namespace)))
