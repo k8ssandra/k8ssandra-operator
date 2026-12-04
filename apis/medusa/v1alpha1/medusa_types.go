@@ -257,15 +257,16 @@ type MedusaClusterTemplate struct {
 	// +optional
 	PurgeBackups *bool `json:"purgeBackups,omitempty"`
 
-	// Pitr configures point-in-time restore (PITR).
+	// Pitr configures Medusa commitlog archiving. Changing or removing this block rolls the Cassandra pods.
 	// +optional
 	Pitr *PitrConfig `json:"pitr,omitempty"`
 }
 
-// PitrConfig configures point-in-time restore (PITR) for Medusa.
+// PitrConfig configures Medusa commitlog archiving for point-in-time recovery (PITR).
 type PitrConfig struct {
-	// Enabled turns on PITR. The operator then configures Medusa to archive commit logs,
-	// accepts PITR restores, and configures Vector to scrape the archiving status from Medusa.
+	// Enabled turns on commitlog archiving and makes new backups eligible for PITR.
+	// A restore target can replay archived commitlogs with archiving disabled.
+	// When Vector is enabled, it scrapes Medusa's metrics for PITR-enabled datacenters.
 	// +kubebuilder:default=false
 	Enabled bool `json:"enabled"`
 

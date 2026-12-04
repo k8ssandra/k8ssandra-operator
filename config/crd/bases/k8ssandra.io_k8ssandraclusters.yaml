@@ -24980,7 +24980,8 @@ spec:
                     type: object
                     x-kubernetes-map-type: atomic
                   pitr:
-                    description: Pitr configures point-in-time restore (PITR).
+                    description: Pitr configures Medusa commitlog archiving. Changing
+                      or removing this block rolls the Cassandra pods.
                     properties:
                       archiveIntervalSeconds:
                         description: |-
@@ -24991,8 +24992,9 @@ spec:
                       enabled:
                         default: false
                         description: |-
-                          Enabled turns on PITR. The operator then configures Medusa to archive commit logs,
-                          accepts PITR restores, and configures Vector to scrape the archiving status from Medusa.
+                          Enabled turns on commitlog archiving and makes new backups eligible for PITR.
+                          A restore target can replay archived commitlogs with archiving disabled.
+                          When Vector is enabled, it scrapes Medusa's metrics for PITR-enabled datacenters.
                         type: boolean
                       spoolDir:
                         description: |-
