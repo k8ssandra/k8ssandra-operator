@@ -33,6 +33,7 @@ When cutting a new release, update the `unreleased` heading to the tag being gen
 * [BUGFIX] [#1887](https://github.com/k8ssandra/k8ssandra-operator/issues/1887) Don't fail a MedusaBackupJob pod while Medusa hasn't written its backup to the storage yet. A pod whose backup isn't found stays in progress for 5 minutes after the job started
 * [BUGFIX] [#967](https://github.com/k8ssandra/k8ssandra-operator/issues/967) Fix Medusa gRPC client address formatting for IPv6 pod IPs
 * [BUGFIX] [#1848](https://github.com/k8ssandra/k8ssandra-operator/issues/1848) Create the MedusaBackup before marking the MedusaBackupJob as finished, so that a transient failure no longer loses it permanently. Also, report a failure instead of ignoring it.
+* [BUGFIX] [#1910](https://github.com/k8ssandra/k8ssandra-operator/issues/1910) Keep Medusa archiving on terminating pods when PITR is disabled or removed, giving them time to upload queued commitlog segments within the existing termination grace period.
 * [DOCS] []() Add PITR orchestration design doc
 * [TESTING] [#1870](https://github.com/k8ssandra/k8ssandra-operator/issues/1870) Raise the host inotify limits before creating kind clusters in CI, as Ubuntu 26.04 runners don't apply them at boot
 

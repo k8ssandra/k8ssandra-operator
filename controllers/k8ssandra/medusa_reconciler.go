@@ -10,6 +10,7 @@ import (
 	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
 	api "github.com/k8ssandra/k8ssandra-operator/apis/k8ssandra/v1alpha1"
 	medusaapi "github.com/k8ssandra/k8ssandra-operator/apis/medusa/v1alpha1"
+	"github.com/k8ssandra/k8ssandra-operator/pkg/annotations"
 	cassandra "github.com/k8ssandra/k8ssandra-operator/pkg/cassandra"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/labels"
 	medusa "github.com/k8ssandra/k8ssandra-operator/pkg/medusa"
@@ -18,6 +19,7 @@ import (
 	"github.com/k8ssandra/k8ssandra-operator/pkg/secret"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/utils"
 	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -222,7 +224,7 @@ func (r *K8ssandraClusterReconciler) reconcileMedusaSecrets(
 	return result.Continue()
 }
 
-// Create the Medusa config map if it doesn't exist
+// Reconcile the Medusa ConfigMap before updating the pod template.
 func (r *K8ssandraClusterReconciler) reconcileMedusaConfigMap(
 	ctx context.Context,
 	remoteClient client.Client,
@@ -232,14 +234,27 @@ func (r *K8ssandraClusterReconciler) reconcileMedusaConfigMap(
 	namespace string,
 ) result.ReconcileResult {
 	logger.Info("Reconciling Medusa configMap on namespace : " + namespace)
-	if kc.Spec.Medusa != nil {
-		medusaIni := medusa.CreateMedusaIni(kc, dcConfig)
-		desiredConfigMap := medusa.CreateMedusaConfigMap(namespace, kc.SanitizedName(), medusaIni)
-		kcKey := utils.GetKey(kc)
-		desiredConfigMap.SetLabels(labels.CleanedUpByLabels(kcKey))
-		if recRes := reconciliation.ReconcileObject(ctx, remoteClient, r.DefaultDelay, *desiredConfigMap); recRes.Completed() {
-			return recRes
+	desiredConfigMap := medusa.CreateMedusaConfigMap(namespace, kc, dcConfig)
+	desiredConfigMap.SetLabels(labels.CleanedUpByLabels(utils.GetKey(kc)))
+	current := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: desiredConfigMap.Name, Namespace: namespace}}
+	_, err := controllerutil.CreateOrUpdate(ctx, remoteClient, current, func() error {
+		// Old pods still need their PITR configuration to drain the spool during disablement.
+		if _, enabled := desiredConfigMap.Data[medusa.MedusaPitrConfigKey]; !enabled {
+			if previous, found := current.Data[medusa.MedusaPitrConfigKey]; found {
+				desiredConfigMap.Data[medusa.MedusaPitrConfigKey] = previous
+			}
 		}
+		annotations.AddHashAnnotation(desiredConfigMap)
+		current.Data = desiredConfigMap.Data
+		current.SetLabels(desiredConfigMap.Labels)
+		current.SetAnnotations(desiredConfigMap.Annotations)
+		return nil
+	})
+	if errors.IsAlreadyExists(err) {
+		return result.RequeueSoon(r.DefaultDelay)
+	}
+	if err != nil {
+		return result.Error(err)
 	}
 	logger.Info("Medusa ConfigMap successfully reconciled")
 	return result.Continue()
