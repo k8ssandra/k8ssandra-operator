@@ -17,6 +17,7 @@ When cutting a new release, update the `unreleased` heading to the tag being gen
 
 * [CHANGE] Use [Medusa v0.32.0](https://github.com/thelastpickle/cassandra-medusa/releases/tag/v0.32.0) by default in Helm and Kustomize deployments
 * [FEATURE] [#1832](https://github.com/k8ssandra/k8ssandra-operator/issues/1832) Add PITR APIs and CRDs
+* [BUGFIX] [#1871](https://github.com/k8ssandra/k8ssandra-operator/issues/1871) Fix a panic when removing a DC in the control-plane cluster while the first remaining DC is in a remote cluster, or when the removed DC's CassandraDatacenter is already gone
 * [FEATURE] [#1833](https://github.com/k8ssandra/k8ssandra-operator/issues/1833) Pass PITR config to Medusa, update pod's annotation on a PITR config change so we force a restart
 * [FEATURE] [#1838](https://github.com/k8ssandra/k8ssandra-operator/issues/1838) Add a validating webhook for MedusaRestoreJob that requires exactly one of spec.backup and spec.targetTimestamp
 * [FEATURE] [#1835](https://github.com/k8ssandra/k8ssandra-operator/issues/1835) Add the PITR branch to the MedusaRestoreJob reconciler
