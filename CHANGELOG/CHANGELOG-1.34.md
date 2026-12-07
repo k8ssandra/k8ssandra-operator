@@ -15,8 +15,6 @@ When cutting a new release, update the `unreleased` heading to the tag being gen
 
 ## unreleased
 
-* [CHANGE] Update cass-operator to v1.33.2 (Helm chart 0.68.2) and k8ssandra-client to v0.9.5
-
 ## v1.34.0 - 2026-10-30
 
 * [BUGFIX] [#1845](https://github.com/k8ssandra/k8ssandra-operator/issues/1845) Don't requeue MedusaBackupJobs that are already finished
