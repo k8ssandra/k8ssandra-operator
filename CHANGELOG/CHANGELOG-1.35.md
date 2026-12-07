@@ -15,6 +15,7 @@ When cutting a new release, update the `unreleased` heading to the tag being gen
 
 ## unreleased
 
+* [CHANGE] Update cass-operator to v1.33.2 (Helm chart 0.68.2) and k8ssandra-client to v0.9.5
 * [CHANGE] [#1911](https://github.com/k8ssandra/k8ssandra-operator/issues/1911) Bump cassandra-medusa to 0.32.0
 * [FEATURE] [#1832](https://github.com/k8ssandra/k8ssandra-operator/issues/1832) Add PITR APIs and CRDs
 * [FEATURE] [#1833](https://github.com/k8ssandra/k8ssandra-operator/issues/1833) Pass PITR config to Medusa, update pod's annotation on a PITR config change so we force a restart
