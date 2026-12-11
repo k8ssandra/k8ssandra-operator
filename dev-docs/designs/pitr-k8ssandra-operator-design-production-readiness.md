@@ -1,6 +1,6 @@
 # Production Readiness Spec: Point-in-Time Recovery (PITR) for k8ssandra-operator
 
-> Design Doc: ./pitr-k8ssandra-operator-design.md
+> Design Doc: ./pitr-k8ssandra-operator-design.md. The section numbers (§) below refer to that file as of tag `v1.35.0`. It was compacted after the release and has no numbered sections now.
 > Status: Completed
 > Date: 2026-10-26
 > Updated: 2026-10-27. Archiving health reporting removed from scope; the operator-side drain gate replaced by a `preStop` hook on the Medusa container (design doc §4.8.2, §7 items 1 and 3).
