@@ -313,8 +313,7 @@ func secureReplicatedSecret(t *testing.T) *api.ReplicatedSecret {
 
 func destinationSecret(
 	replicatedSecret *api.ReplicatedSecret,
-	namespace string,
-	name string,
+	namespace, name string,
 	ownerUID types.UID,
 ) *corev1.Secret {
 	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{

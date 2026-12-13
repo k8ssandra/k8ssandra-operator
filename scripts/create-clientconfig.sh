@@ -163,14 +163,14 @@ clientconfig_path="${output_dir}/${clientconfig_name}.yaml"
 echo "Creating ClientConfig $clientconfig_path"
 
 secret_replication_yaml=""
-if [ ${#secret_replication_routes[@]} -gt 0 ]; then
+if [[ ${#secret_replication_routes[@]} -gt 0 ]]; then
   secret_replication_yaml=$(
     printf '%s\n' "  secretReplication:"
     printf '%s\n' "    namespaceMappings:"
     for route in "${secret_replication_routes[@]}"; do
       src="${route%%:*}"
       dst="${route#*:}"
-      if [ -z "$src" ] || [ -z "$dst" ]; then
+      if [[ -z "$src" || -z "$dst" ]]; then
         echo "Invalid --secret-replication-route $route; expected source:target"
         exit 1
       fi

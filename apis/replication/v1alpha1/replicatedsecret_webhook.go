@@ -151,8 +151,7 @@ func (a *replicatedSecretAuthorizer) authorize(
 func (a *replicatedSecretAuthorizer) reviewSecretAccess(
 	ctx context.Context,
 	userInfo authenticationv1.UserInfo,
-	verb string,
-	namespace string,
+	verb, namespace string,
 ) error {
 	review := &authorizationv1.SubjectAccessReview{
 		Spec: authorizationv1.SubjectAccessReviewSpec{
