@@ -25,7 +25,7 @@ global:
         registry: "docker.io"
         repository: "k8ssandra"
         name: "medusa"
-        tag: "0.31.1"
+        tag: "0.32.0"
     types:
       dse:
         registry: "docker.io"
@@ -112,7 +112,7 @@ client:
     # -- Image repository for the client
     repository: k8ssandra/k8ssandra-client
     # -- Tag of the client image to pull from
-    tag: v0.9.0
+    tag: v0.9.5
     # -- Pull policy for the client container
     pullPolicy: IfNotPresent
   # -- HTTPS proxy address to use for communication to helm.k8ssandra.io

@@ -91,12 +91,15 @@ INSERT INTO pitr_e2e.rows (id, value) VALUES (2, 'base-two');
 }
 
 func (s *medusaPitrTest) backupWithPitr(t *testing.T) {
-	ini := s.medusaIni(t)
-	require.Contains(t, ini, "[pitr]")
-	require.Contains(t, ini, fmt.Sprintf("commitlog_archive_interval_seconds = %d", pitrIntervalSeconds))
+	pods := s.readyPods(t, s.source)
+	for _, pod := range pods {
+		ini := s.medusaIni(t, pod.Name)
+		require.Contains(t, ini, "[pitr]", pod.Name)
+		require.Contains(t, ini, fmt.Sprintf("commitlog_archive_interval_seconds = %d", pitrIntervalSeconds), pod.Name)
+	}
 	s.baseBackup = "pitr-base"
 	// The rolling restart separates the two snapshots and the intervening timestamp.
-	require.Greater(t, s.podTime(t, s.readyPods(t, s.source)[0].Name).Sub(s.betweenBackups), time.Second)
+	require.Greater(t, s.podTime(t, pods[0].Name).Sub(s.betweenBackups), time.Second)
 	s.backup(t, s.baseBackup)
 }
 
@@ -292,7 +295,9 @@ func (s *medusaPitrTest) disable(t *testing.T) {
 	s.waitForRoll(t, pods, false)
 	s.checkTermination(t, watch, pods, false)
 	s.requireNoFailedHooks(t, pods)
-	require.NotContains(t, s.medusaIni(t), "[pitr]")
+	for _, pod := range s.readyPods(t, s.source) {
+		require.NotContains(t, s.medusaIni(t, pod.Name), "[pitr]", pod.Name)
+	}
 }
 
 func (s *medusaPitrTest) getCluster(t *testing.T) *k8ssandraapi.K8ssandraCluster {
@@ -302,13 +307,12 @@ func (s *medusaPitrTest) getCluster(t *testing.T) *k8ssandraapi.K8ssandraCluster
 	return kc
 }
 
-func (s *medusaPitrTest) medusaIni(t *testing.T) string {
+func (s *medusaPitrTest) medusaIni(t *testing.T, pod string) string {
 	t.Helper()
-	configMap := medusapkg.CreateMedusaConfigMap(s.source.Namespace, s.cluster.Name, "")
-	key := framework.NewClusterKey(s.source.K8sContext, configMap.Namespace, configMap.Name)
-	require.NoError(t, s.f.Get(s.ctx, key, configMap))
-	require.NotEmpty(t, configMap.Data["medusa.ini"])
-	return configMap.Data["medusa.ini"]
+	ini, err := s.exec(s.ctx, s.source, pod, "medusa", "cat", "/etc/medusa/medusa.ini")
+	require.NoError(t, err)
+	require.NotEmpty(t, strings.TrimSpace(ini), "mounted Medusa config in %s", pod)
+	return ini
 }
 
 func (s *medusaPitrTest) setPitr(t *testing.T, enabled bool) {

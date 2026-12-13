@@ -16,7 +16,7 @@ Medusa is gaining PITR support — continuous archiving of Cassandra commitlog s
 
 The operator's role is narrowly defined:
 
-1. Let the user **enable PITR** by setting it in the Medusa config (which the operator renders into `medusa.ini` via a ConfigMap).
+1. Let the user **enable PITR** through `spec.medusa.pitr.enabled`. The operator stores the enabled Medusa config under the `medusa-pitr.ini` key, which pods mount at `/etc/medusa/medusa.ini`.
 2. Let the user **execute a PITR restore** by specifying a `targetTimestamp` on `MedusaRestoreJob` instead of a backup name.
 3. **Keep the archived stream complete when a pod stops.** With archiving on, a pod must upload the commitlog segments still in its spool before it is deleted. The operator arranges this with a `preStop` hook on the Medusa container (§4.8.2). An in-place PITR restore relies on it (§4.7.5).
 4. **Route Medusa's archiving metrics.** Medusa serves Prometheus metrics for the commitlog archiver on each sidecar. When the Vector agent is enabled, the operator adds a scrape source for that endpoint to the Vector configuration it already builds (§4.12). The operator reads none of the metrics.
@@ -77,7 +77,7 @@ The Medusa spec adds a `PreparePitrRestore` RPC to the gRPC server. The operator
 
 | # | Criterion | How verified |
 |---|---|---|
-| SC1 | `pitr.enabled: true` in `K8ssandraCluster` causes the operator to emit a `[pitr]` section in `medusa.ini`; `pitr.enabled: false` (or absent) produces no `[pitr]` section | Unit test on `CreateMedusaIni` |
+| SC1 | The rendered Medusa config includes a `[pitr]` section when a `K8ssandraCluster` sets `pitr.enabled: true`. Disabled or absent PITR settings produce a config without that section. | Unit test on `CreateMedusaIni` |
 | SC2 | A `MedusaRestoreJob` with `targetTimestamp` set calls `PreparePitrRestore`, sets the `pitr` block in `RESTORE_MAPPING`, and completes the rolling restart | Integration test |
 | SC3 | A `MedusaRestoreJob` with both `backup` and `targetTimestamp` set is rejected by the webhook | Webhook unit test |
 | SC4 | A `MedusaRestoreJob` without `targetTimestamp` follows the existing code path with no behaviour change on success; the two failure-path changes named in G2 are the only differences | Existing test suite; zero new failures |
@@ -95,7 +95,7 @@ SC5, SC8, and SC9 were removed on 2026-10-27 with the archiving status surface (
 
 The feature has four parts:
 
-1. **Config surface (`pitr` field on `MedusaClusterTemplate`):** A new optional `Pitr *PitrConfig` field. When set and `Enabled: true`, `CreateMedusaIni` renders a `[pitr]` section in the `medusa.ini` ConfigMap. The operator exposes three of Medusa's five `[pitr]` keys: `enabled`, `commitlog_archive_interval_seconds`, and `commitlog_spool_dir`. The staging directory and the restore grace period keep Medusa's defaults. When `Pitr` is nil or `Enabled` is false (the default), no `[pitr]` section is emitted.
+1. **Config surface.** When the optional `Pitr *PitrConfig` field on `MedusaClusterTemplate` has `Enabled: true`, `CreateMedusaIni` renders a `[pitr]` section. The operator stores that config under the `medusa-pitr.ini` key in the `<cluster>-medusa` ConfigMap. PITR-enabled pods mount that key at `/etc/medusa/medusa.ini`. The operator exposes three Medusa settings in the `[pitr]` section, `enabled`, `commitlog_archive_interval_seconds`, and `commitlog_spool_dir`. The staging directory and the restore grace period keep Medusa's defaults. With PITR disabled or unset, pods mount the `medusa.ini` key, whose config omits the `[pitr]` section (§4.8.1).
 
 2. **PITR restore path (`targetTimestamp` on `MedusaRestoreJobSpec`):** When `targetTimestamp` is set, the restore reconciler:
    1. Calls `PreparePitrRestore(datacenter, targetTimestamp)` on one Medusa sidecar, for the DC named in `spec.cassandraDatacenter`. Medusa picks, per node, the latest backup taken with PITR enabled before the timestamp. If any node has none, the job fails and nothing is touched.
@@ -131,8 +131,8 @@ flowchart TD
         R3["Vector reconciler<br>CreateCassandraVectorToml"]
     end
 
-    subgraph medusaConfigMap ["medusa.ini ConfigMap"]
-        CM["medusa.ini<br>[pitr] section"]
+    subgraph medusaConfigMap ["Medusa ConfigMap"]
+        CM["medusa-pitr.ini key<br>[pitr] section"]
     end
 
     subgraph podTemplate ["Cassandra pod template"]
@@ -154,6 +154,7 @@ flowchart TD
 
     U1 --> R1 --> CM
     R1 --> PT
+    CM -->|Mounted at /etc/medusa/medusa.ini| PT
     U1 --> R3 --> VC
     VC -.scrapes.-> G2
     U2 --> R2 --> G1
@@ -633,9 +634,13 @@ Two things in the Cassandra pod template depend on `spec.medusa.pitr`. Both are 
 
 #### 4.8.1 Pod restart on a `pitr` change
 
-Archiving is armed at pod start only. The initContainer writes `archive_command` into `commitlog_archiving.properties` when `pitr.enabled` is true (Medusa spec §4.8), Cassandra reads that file once when its commit log starts, and Medusa starts its archiver thread in `Server.serve()`. The operator writes only the `medusa.ini` ConfigMap, and nothing restarts the pods when a ConfigMap changes. So a change to `spec.medusa.pitr` on a running cluster would otherwise take effect only at the next unrelated restart, and until then the pod archives nothing.
+Cassandra arms commitlog archiving at pod startup. The Medusa init container writes `archive_command` into `commitlog_archiving.properties` when its configuration enables PITR (Medusa spec §4.8). Cassandra reads that file once when its commit log starts, and the Medusa sidecar starts its archiver thread in `Server.serve()`.
 
-To close this, `UpdateMedusaInitContainer` in `pkg/medusa/reconcile.go` sets the pod template annotation `k8ssandra.io/medusa-pitr-hash` to a hash of `spec.medusa.pitr`, with the hash function `annotations.AddHashAnnotation` uses, and only when `spec.medusa.pitr` is non-nil. A changed annotation changes the `CassandraDatacenter` pod template, and cass-operator rolls the pods as it does for any template change. A cluster without `pitr` gets no annotation, so G2 holds. Removing the `pitr` block removes the annotation, which also rolls the pods and disarms archiving. The first enablement usually comes with a Medusa image bump, which rolls the pods anyway; the annotation makes the later toggles behave the same. The hook and grace period of §4.8.2 also change the template, but the annotation is the rule the user can count on: any change to the block rolls the pods.
+`UpdateMedusaInitContainer` in `pkg/medusa/reconcile.go` sets the pod template annotation `k8ssandra.io/medusa-pitr-hash` to a hash of `spec.medusa.pitr` when the block is present. Changing the block updates the hash, and removing it clears the annotation. Either change updates the `CassandraDatacenter` pod template and triggers a roll by cass-operator. PITR-disabled pods use the standard ConfigMap mount. With the block absent, the pod template has no PITR annotation (G2, SC10).
+
+The `<cluster>-medusa` ConfigMap stores the disabled configuration under `medusa.ini` and stores the enabled configuration under `medusa-pitr.ini` when PITR is enabled. The PITR-enabled pod template projects `medusa-pitr.ini` to `/etc/medusa/medusa.ini` for both the Medusa init container and sidecar. When PITR is disabled or removed, the operator retains `medusa-pitr.ini` with PITR enabled and its previous storage settings so old pods can keep uploading while their `preStop` hooks wait for the spool to empty (§4.8.2). The key stays in the ConfigMap after the rollout. Re-enabling PITR replaces its contents with the newly rendered enabled configuration.
+
+PITR-disabled pods mount every key from the ConfigMap. If the retained key is present, it appears as `/etc/medusa/medusa-pitr.ini`. The Medusa init container and sidecar read only `/etc/medusa/medusa.ini`, which contains the disabled configuration.
 
 #### 4.8.2 Final upload before a pod stops
 
@@ -836,7 +841,7 @@ The first design of the final upload (§4.7.5) was a gate in the restore reconci
 - **Older Medusa images** that do not have `PreparePitrRestore` will return an `UNIMPLEMENTED` gRPC error. The reconciler treats this as a terminal error on the `MedusaRestoreJob` with an appropriate message. Users must upgrade Medusa before using PITR. The operator does not check the Medusa image at admission: the tag is a free string, and the operator has no table of which tag carries which RPC. This error, raised before the DC is stopped, is the gate.
 - **Minimum Medusa image** for PITR must have every behaviour in §4.10. An image with `PreparePitrRestore` but without items 3 to 6 silently skips the SSTable restore or the replay. The release notes must name one minimum Medusa version. This document cannot name it: Medusa has not shipped it (§1).
 - **`spec.backup` field change from required to optional:** The CRD schema change makes `backup` optional. Existing objects written with `backup` set are fully backward compatible. The webhook enforces "exactly one of backup/targetTimestamp" at admission time. There is no new API version. `v1alpha1` keeps its name, relaxing `required` on one field is a compatible schema change, and stored objects are not rewritten.
-- **Upgrade order.** The restore runs in the data plane. A data plane whose `MedusaRestoreJob` CRD is old prunes `targetTimestamp` on admission, and an old data plane operator ignores it. The job then has no `backup` and no target, and it fails to find a backup named `""` on every reconcile. The datacenter is never stopped. Upgrade data plane CRDs and operators before creating a PITR `MedusaRestoreJob`. Archiving itself needs only the control plane: the `[pitr]` section, the annotation, the hook, and the grace period all travel in the `medusa.ini` ConfigMap and the `CassandraDatacenter` pod template, which an old data plane accepts. This order goes into the user-facing PITR documentation and the release notes of the version that ships it, together with three more notes: any change to `spec.medusa.pitr` rolls the Cassandra pods (§4.8.1); pod stops take longer with `pitr.enabled` (§4.8.2); and a downgrade must wait until no PITR `MedusaRestoreJob` is in progress, because the old CRD drops `targetTimestamp` from a job that is mid-way. Setting `pitr.enabled: false` first is good practice: an old control plane CRD drops `spec.medusa.pitr`, and the old operator then rolls the pods without the hook, which is the same end state.
+- **Upgrade order.** The restore runs in the data plane. A data plane whose `MedusaRestoreJob` CRD is old prunes `targetTimestamp` on admission, and an old data plane operator ignores it. The job then has no `backup` and no target, and it fails to find a backup named `""` on every reconcile. The datacenter is never stopped. Upgrade data plane CRDs and operators before creating a PITR `MedusaRestoreJob`. The control plane configures archiving by writing the `[pitr]` section to the `medusa-pitr.ini` ConfigMap key. It sets the volume projection, annotation, hook, and grace period on the `CassandraDatacenter` pod template. An old data plane accepts both objects. This order goes into the user-facing PITR documentation and the release notes of the version that ships it, together with three more notes: any change to `spec.medusa.pitr` rolls the Cassandra pods (§4.8.1); pod stops take longer with `pitr.enabled` (§4.8.2); and a downgrade must wait until no PITR `MedusaRestoreJob` is in progress, because the old CRD drops `targetTimestamp` from a job that is mid-way. Setting `pitr.enabled: false` first is good practice: an old control plane CRD drops `spec.medusa.pitr`, and the old operator then rolls the pods without the hook, which is the same end state.
 
 ### 6.2 Security & Privacy
 
@@ -906,7 +911,7 @@ The first design of the final upload (§4.7.5) was a gate in the restore reconci
 
 **Integration tests:**
 1. Create a `K8ssandraCluster` without `pitr`. Take a backup. Then set `pitr.enabled: true` and wait for the rolling restart it triggers (§4.8.1).
-2. Verify `medusa.ini` ConfigMap contains `[pitr]` section. Take a backup. It is the first PITR-enabled backup and the base for steps 6 to 10; the step 1 backup has no snapshot-time marker (§4.10 item 1).
+2. Verify that `/etc/medusa/medusa.ini` inside each ready pod's `medusa` container contains the `[pitr]` section and the configured `commitlog_archive_interval_seconds`. Take a backup. It is the first PITR-enabled backup and the base for steps 6 to 10. The step 1 backup has no snapshot-time marker (§4.10 item 1).
 3. Run workload; wait until the archiver has uploaded segments on all nodes: poll until the bucket has at least one object under each node's `commitlogs/` prefix (Medusa spec §4.11) and no file in any pod's spool directory is older than two intervals. Do not wait for an empty spool: it is empty only between ticks on an idle node, and under load it drains continuously (Medusa spec §6.1). Also verify that every `medusa` container has the `preStop` hook and that the pods' `terminationGracePeriodSeconds` is `120 + 2 × interval` (W1 exit condition).
 4. Record `targetTimestamp` mid-workload.
 5. After `targetTimestamp`, write a distinct set of rows (and delete some pre-target rows).

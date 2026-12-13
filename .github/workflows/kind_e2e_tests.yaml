@@ -20,6 +20,11 @@ on:
       kind_node_version:
         required: true
         type: string
+concurrency:
+  # Pull request runs share a group per PR, so a new push cancels the previous run.
+  # Other events get a group of their own (run_id) and are never cancelled.
+  group: kind-e2e-${{ github.event.pull_request.number || github.run_id }}-${{ inputs.kind_node_version }}
+  cancel-in-progress: true
 jobs:
   set_kind_node_version:
     runs-on: ubuntu-latest

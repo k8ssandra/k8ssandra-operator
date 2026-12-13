@@ -218,13 +218,15 @@ func (s *medusaPitrTest) deletePodDuringWrites(t *testing.T) {
 		defer close(done)
 		for writerCtx.Err() == nil {
 			if err := s.writeChurn(writerCtx, pods[1].Name, "ONE", pitrChurnBatches/2); err != nil {
-				// The workload rewrites the same filler rows. A Cassandra
-				// timeout can be retried. While a replica is down, the
-				// authenticated coordinator can also lose its auth quorum.
+				// The workload rewrites the same filler rows, so write timeouts
+				// are safe to retry. New cqlsh sessions can also fail while
+				// deleting a replica leaves the coordinator without auth quorum.
 				message := err.Error()
-				authQuorumUnavailable := deleting.Load() && strings.Contains(message, "Unable to perform auth") &&
+				authQuorumUnavailable := strings.Contains(message, "Unable to perform auth") &&
 					strings.Contains(message, "Cannot achieve consistency level LOCAL_QUORUM")
-				if strings.Contains(message, "WriteTimeout:") || strings.Contains(message, "OperationTimedOut:") || authQuorumUnavailable {
+				connectionUnavailable := strings.Contains(message, "Unable to connect to any servers")
+				retryDuringDeletion := deleting.Load() && (authQuorumUnavailable || connectionUnavailable)
+				if strings.Contains(message, "WriteTimeout:") || strings.Contains(message, "OperationTimedOut:") || retryDuringDeletion {
 					continue
 				}
 				if writerCtx.Err() == nil {
