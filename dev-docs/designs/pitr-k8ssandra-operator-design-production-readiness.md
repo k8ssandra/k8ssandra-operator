@@ -16,10 +16,10 @@
 
 | # | Workflow | Entry point | Exit condition |
 |---|---|---|---|
-| W1 | Enable archiving | Set `spec.medusa.pitr.enabled: true` on `K8ssandraCluster` | `medusa.ini` has a `[pitr]` section, pods rolled, the `medusa` container of every pod has the `preStop` hook, and the pods' `terminationGracePeriodSeconds` is `120 + 2 × interval` |
+| W1 | Enable archiving | Set `spec.medusa.pitr.enabled: true` on `K8ssandraCluster` | Pods rolled. Each replacement pod's `medusa` container has a `[pitr]` section in `/etc/medusa/medusa.ini` and a `preStop` hook. The pods' `terminationGracePeriodSeconds` is `120 + 2 × interval`. |
 | W2 | In-place PITR restore | Create `MedusaRestoreJob` with `targetTimestamp`, no `backup` | DC stops (each pod uploads its spool before it is deleted, no `FailedPreStopHook` event for the `medusa` container), DC starts, `FinishTime` set when DC is `Ready` |
 | W3 | Out-of-place PITR restore | Same job on a DC with equal topology and different pod names, `storageProperties.prefix` pointing at the source | No `preStop` hook on the target's `medusa` container (the target has no `pitr`), `RESTORE_MAPPING` has `in_place: false`, `FinishTime` set |
-| W5 | Disable archiving | Set `pitr.enabled: false` or remove `pitr` | Pods rolled, no `[pitr]` section, no `preStop` hook, grace period back to cass-operator's default |
+| W5 | Disable archiving | Set `pitr.enabled: false` or remove `pitr` | Pods rolled. Each replacement pod's `medusa` container has no `[pitr]` section in `/etc/medusa/medusa.ini` and no `preStop` hook. The grace period is back to cass-operator's default. |
 
 W4 (observe archiving health) was removed on 2026-10-27. W5 keeps its number.
 

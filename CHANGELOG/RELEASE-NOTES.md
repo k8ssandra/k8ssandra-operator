@@ -1,5 +1,26 @@
 # k8ssandra-operator - Release Notes
 
+## v1.35.0 (unreleased)
+
+### Medusa point-in-time recovery
+
+PITR archives Cassandra commitlogs and restores a datacenter to a timestamp. Requires Medusa v0.32.0 or later. Helm and Kustomize installations default to `k8ssandra/medusa:0.32.0`. [Medusa v0.32.0 release](https://github.com/thelastpickle/cassandra-medusa/releases/tag/v0.32.0).
+
+* Upgrade the data plane CRDs and operators first. Then upgrade the control plane. Update any older Medusa image overrides before enabling `spec.medusa.pitr.enabled`.
+* Before downgrading, wait for every `MedusaRestoreJob` with `targetTimestamp` to finish. Set `spec.medusa.pitr.enabled` to `false` on every `K8ssandraCluster` or remove each `pitr` block, and wait for the pod rolls. Existing jobs with `backup` set remain valid under both sets of CRDs.
+* Any change to `spec.medusa.pitr` rolls the Cassandra pods. With archiving enabled, pod stops wait for the commitlog spool to upload. The operator sets a minimum pod termination grace period of `120 + 2 × archiveIntervalSeconds` seconds, or 240 seconds with the default interval. It preserves any larger value already set on the pod template.
+* `MedusaRestoreJob.spec.backup` is now optional. Set exactly one of `backup` and `targetTimestamp`.
+
+Known limitations in Medusa v0.32.0:
+
+* Recreating a pod before Cassandra completes its first startup can clear the replay cutoff. Cassandra can then apply mutations past the target.
+* Restarting Cassandra in the same pod after a restore can reuse the old replay cutoff and discard newer unflushed writes. Replace the pod when restarting a restored node.
+* Downloaded commitlogs are not individually verified against storage. Cassandra can accept a truncated last segment and complete with a data gap.
+* A restore cannot reliably detect missing archived segments. It can complete with a data gap.
+* The metrics endpoint requires a configured port. The operator configures it and uses port 9500 by default. A metrics port bind failure prevents the Medusa sidecar from starting.
+
+An in-place restore can miss segments if the termination grace period expires before the spool drains. Repeated PITR restores can replay commitlogs from a discarded timeline until timeline floor support is available.
+
 ## v1.30.0
 
 MCAC is now disabled by default. If one wishes to use it on products that still support it, it must be enabled manually by setting the following parameters:

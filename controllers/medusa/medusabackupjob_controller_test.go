@@ -20,6 +20,8 @@ import (
 	"github.com/k8ssandra/k8ssandra-operator/test/framework"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
@@ -36,6 +39,8 @@ const (
 	successfulBackupName = "good-backup"
 	failingBackupName    = "bad-backup"
 	missingBackupName    = "missing-backup"
+	lateBackupName       = "good-late-backup"
+	lateBackupNotFound   = 3
 	backupWithNoPods     = "backup-with-no-pods"
 	backupWithNilSummary = "backup-with-nil-summary"
 	dc1PodPrefix         = "192.168.1."
@@ -48,7 +53,8 @@ const (
 
 var (
 	alreadyReportedFailingBackup = false
-	alreadyReportedMissingBackup = false
+	// missingBackupClient is the client of the pod that never finds missingBackupName
+	missingBackupClient *fakeMedusaClient
 )
 
 func testMedusaBackupDatacenter(t *testing.T, ctx context.Context, f *framework.Framework, namespace string) {
@@ -176,9 +182,21 @@ func testMedusaBackupDatacenter(t *testing.T, ctx context.Context, f *framework.
 	backupCreated = createAndVerifyMedusaBackup(dc1Key, dc1, f, ctx, require, t, namespace, failingBackupName)
 	require.False(backupCreated, "the backup object shouldn't have been created")
 
-	// a missing backup is one that never gets to start (on one pod)
+	// a missing backup is one that never gets to start (on one pod). It fails once the grace period is over.
 	backupCreated = createAndVerifyMedusaBackup(dc1Key, dc1, f, ctx, require, t, namespace, missingBackupName)
 	require.False(backupCreated, "the backup object shouldn't have been created")
+	missingJob := &api.MedusaBackupJob{}
+	require.NoError(f.Get(ctx, framework.NewClusterKey(dc1Key.K8sContext, namespace, missingBackupName), missingJob))
+	require.Len(missingJob.Status.Failed, 1, "the pod that never found the backup should have failed")
+	require.Len(missingJob.Status.Finished, int(dc1.Spec.Size)-1)
+
+	// a late backup is not found for the first polls, until Medusa writes its start marker (#1887)
+	backupCreated = createAndVerifyMedusaBackup(dc1Key, dc1, f, ctx, require, t, namespace, lateBackupName)
+	require.True(backupCreated, "the backup object should have been created")
+	lateJob := &api.MedusaBackupJob{}
+	require.NoError(f.Get(ctx, framework.NewClusterKey(dc1Key.K8sContext, namespace, lateBackupName), lateJob))
+	require.Empty(lateJob.Status.Failed, "a backup that is found within the grace period must not fail")
+	require.Len(lateJob.Status.Finished, int(dc1.Spec.Size))
 
 	// in K8OP-294 we found out we can try to make backups on StatefulSets with no pods
 	backupCreated = createAndVerifyMedusaBackup(dc1Key, dc1, f, ctx, require, t, namespace, backupWithNoPods)
@@ -262,7 +280,8 @@ func createAndVerifyMedusaBackup(dcKey framework.ClusterKey, dc *cassdcapi.Cassa
 		t.Log("verify that the backups start eventually")
 		verifyBackupJobStarted(require.Eventually, t, dc, f, ctx, backupKey)
 		if backupName != backupWithNilSummary {
-			// backup that will receive a nil summary will never finish, can't assert on that
+			// the backup that gets reported as in progress forever never finishes,
+			// so there is nothing to assert on
 			verifyBackupJobFinished(t, require, dc, f, ctx, backupKey, backupName)
 		}
 	} else {
@@ -433,6 +452,8 @@ func (f *fakeMedusaClientFactory) GetRequestedBackups(dc string) map[string][]st
 type fakeMedusaClient struct {
 	RequestedBackups []string
 	DcName           string
+	// statusPolls counts the BackupStatus calls per backup name
+	statusPolls map[string]int
 }
 
 func newFakeMedusaClient(dcName string) *fakeMedusaClient {
@@ -441,8 +462,8 @@ func newFakeMedusaClient(dcName string) *fakeMedusaClient {
 	// we need to reset this state between tests
 	// doing it here is great since we make a new fake client for each test anyway
 	alreadyReportedFailingBackup = false
-	alreadyReportedMissingBackup = false
-	return &fakeMedusaClient{RequestedBackups: make([]string, 0), DcName: dcName}
+	missingBackupClient = nil
+	return &fakeMedusaClient{RequestedBackups: make([]string, 0), DcName: dcName, statusPolls: make(map[string]int)}
 }
 
 func (c *fakeMedusaClient) Clear() {
@@ -458,70 +479,85 @@ func (c *fakeMedusaClient) CreateBackup(ctx context.Context, name string, backup
 	return &medusa.BackupResponse{BackupName: name, Status: medusa.StatusType_IN_PROGRESS}, nil
 }
 
+func (c *fakeMedusaClient) GetBackup(ctx context.Context, name string) (*medusa.BackupSummary, error) {
+	for _, requested := range c.RequestedBackups {
+		if requested == name {
+			return fakeBackupSummary(name), nil
+		}
+	}
+	// reproducing what the gRPC client would send, Medusa does not use a NotFound status here
+	return nil, fmt.Errorf("failed to get backup due to error: 'The backup %s does not exist'", name)
+}
+
 func (c *fakeMedusaClient) GetBackups(ctx context.Context) ([]*medusa.BackupSummary, error) {
 	backups := make([]*medusa.BackupSummary, 0)
 
 	for _, name := range c.RequestedBackups {
-		// return status based on the backup name
-		// since we're implementing altogether different method of the Medusa client, we cannot reuse the BackupStatus logic
-		// but we still want to "mock" failing backups
-		// this does not get called per node/pod, se we don't need to track counts of what we returned
-		var status medusa.StatusType
-		if strings.HasPrefix(name, "good") {
-			status = *medusa.StatusType_SUCCESS.Enum()
-		} else if strings.HasPrefix(name, "bad") {
-			status = *medusa.StatusType_FAILED.Enum()
-		} else if strings.HasPrefix(name, "missing") {
-			status = *medusa.StatusType_UNKNOWN.Enum()
-		} else {
-			status = *medusa.StatusType_IN_PROGRESS.Enum()
-		}
-
-		var backup *medusa.BackupSummary
-		if strings.HasPrefix(name, backupWithNilSummary) {
-			backup = nil
-		} else {
-			backup = &medusa.BackupSummary{
-				BackupName:    name,
-				StartTime:     0,
-				FinishTime:    10,
-				TotalNodes:    3,
-				FinishedNodes: 3,
-				TotalObjects:  fakeBackupFileCount,
-				TotalSize:     fakeBackupByteSize,
-				Status:        status,
-				Nodes: []*medusa.BackupNode{
-					{
-						Host:       "host1",
-						Tokens:     []int64{1, 2, 3},
-						Datacenter: "dc1",
-						Rack:       "rack1",
-					},
-					{
-						Host:       "host2",
-						Tokens:     []int64{1, 2, 3},
-						Datacenter: "dc1",
-						Rack:       "rack1",
-					},
-					{
-						Host:       "host3",
-						Tokens:     []int64{1, 2, 3},
-						Datacenter: "dc1",
-						Rack:       "rack1",
-					},
-				},
-			}
-		}
-		backups = append(backups, backup)
+		backups = append(backups, fakeBackupSummary(name))
 	}
 	return backups, nil
+}
+
+// the summary depends on the backup name, which is how we "mock" failing backups
+func fakeBackupSummary(name string) *medusa.BackupSummary {
+	var status medusa.StatusType
+	if strings.HasPrefix(name, "good") {
+		status = *medusa.StatusType_SUCCESS.Enum()
+	} else if strings.HasPrefix(name, "bad") {
+		status = *medusa.StatusType_FAILED.Enum()
+	} else if strings.HasPrefix(name, "missing") {
+		status = *medusa.StatusType_UNKNOWN.Enum()
+	} else {
+		status = *medusa.StatusType_IN_PROGRESS.Enum()
+	}
+
+	if strings.HasPrefix(name, backupWithNilSummary) {
+		return nil
+	}
+	return &medusa.BackupSummary{
+		BackupName:    name,
+		StartTime:     0,
+		FinishTime:    10,
+		TotalNodes:    3,
+		FinishedNodes: 3,
+		TotalObjects:  fakeBackupFileCount,
+		TotalSize:     fakeBackupByteSize,
+		Status:        status,
+		Nodes: []*medusa.BackupNode{
+			{
+				Host:       "host1",
+				Tokens:     []int64{1, 2, 3},
+				Datacenter: "dc1",
+				Rack:       "rack1",
+			},
+			{
+				Host:       "host2",
+				Tokens:     []int64{1, 2, 3},
+				Datacenter: "dc1",
+				Rack:       "rack1",
+			},
+			{
+				Host:       "host3",
+				Tokens:     []int64{1, 2, 3},
+				Datacenter: "dc1",
+				Rack:       "rack1",
+			},
+		},
+	}
 }
 
 func (c *fakeMedusaClient) BackupStatus(ctx context.Context, name string) (*medusa.BackupStatusResponse, error) {
 	// return different status for differently named backups
 	// but for each not-successful backup, return not-a-success only once
+	c.statusPolls[name]++
 	var status medusa.StatusType
 	if strings.HasPrefix(name, successfulBackupName) {
+		status = medusa.StatusType_SUCCESS
+	} else if strings.HasPrefix(name, lateBackupName) {
+		if c.statusPolls[name] <= lateBackupNotFound {
+			// Medusa hasn't written the backup's start marker yet
+			return nil, fmt.Errorf("rpc error: code = NotFound desc = backup <%s> does not exist", name)
+		}
 		status = medusa.StatusType_SUCCESS
 	} else if strings.HasPrefix(name, failingBackupName) {
 		if !alreadyReportedFailingBackup {
@@ -531,13 +567,14 @@ func (c *fakeMedusaClient) BackupStatus(ctx context.Context, name string) (*medu
 			status = medusa.StatusType_SUCCESS
 		}
 	} else if strings.HasPrefix(name, missingBackupName) {
-		if !alreadyReportedMissingBackup {
-			alreadyReportedMissingBackup = true
+		if missingBackupClient == nil {
+			missingBackupClient = c
+		}
+		if missingBackupClient == c {
 			// reproducing what the gRPC client would send. sadly, it's not a proper NotFound error
 			return nil, fmt.Errorf("rpc error: code = NotFound desc = backup <%s> does not exist", name)
-		} else {
-			status = medusa.StatusType_SUCCESS
 		}
+		status = medusa.StatusType_SUCCESS
 	} else {
 		status = medusa.StatusType_IN_PROGRESS
 	}
@@ -695,6 +732,412 @@ func TestMedusaBackupJobNotRequeuedWhenDone(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, reconcile.Result{}, result)
 			}
+		})
+	}
+}
+
+// medusaClientWithFlakyGetBackup fails the first few GetBackup calls, then answers normally.
+type medusaClientWithFlakyGetBackup struct {
+	medusa.Client
+	factory *flakyMedusaClientFactory
+}
+
+func (c *medusaClientWithFlakyGetBackup) Close() error {
+	return nil
+}
+
+func (c *medusaClientWithFlakyGetBackup) GetBackup(ctx context.Context, name string) (*medusa.BackupSummary, error) {
+	c.factory.getBackupCalls = append(c.factory.getBackupCalls, name)
+	if c.factory.failures > 0 {
+		c.factory.failures--
+		if c.factory.failureErr != nil {
+			return nil, c.factory.failureErr
+		}
+		if c.factory.failureMessage != "" {
+			return nil, fmt.Errorf("%s", c.factory.failureMessage)
+		}
+		return nil, fmt.Errorf("medusa sidecar is unreachable")
+	}
+	if c.factory.emptyAnswer {
+		return nil, nil
+	}
+	for _, summary := range c.factory.summaries {
+		if summary.BackupName == name {
+			return summary, nil
+		}
+	}
+	return nil, fmt.Errorf("failed to get backup due to error: 'The backup %s does not exist'", name)
+}
+
+func (c *medusaClientWithFlakyGetBackup) GetBackups(ctx context.Context) ([]*medusa.BackupSummary, error) {
+	c.factory.getBackupsCalls++
+	return c.factory.summaries, nil
+}
+
+type flakyMedusaClientFactory struct {
+	summaries       []*medusa.BackupSummary
+	failures        int
+	failureMessage  string
+	failureErr      error
+	emptyAnswer     bool
+	getBackupCalls  []string
+	getBackupsCalls int
+}
+
+func (f *flakyMedusaClientFactory) NewClient(address string) (medusa.Client, error) {
+	return &medusaClientWithFlakyGetBackup{factory: f}, nil
+}
+
+func (f *flakyMedusaClientFactory) NewClientWithTLS(address string, secret *corev1.Secret) (medusa.Client, error) {
+	return f.NewClient(address)
+}
+
+// The finish time makes a MedusaBackupJob terminal, so it must only be set once the MedusaBackup
+// exists.
+func TestMedusaBackupJobCreatesBackupBeforeFinishing(t *testing.T) {
+	const backupName = "backup"
+
+	summaryOf := func(name string) *medusa.BackupSummary {
+		return &medusa.BackupSummary{
+			BackupName:    name,
+			TotalNodes:    1,
+			FinishedNodes: 1,
+			TotalObjects:  fakeBackupFileCount,
+			TotalSize:     fakeBackupByteSize,
+			Status:        medusa.StatusType_SUCCESS,
+			Nodes:         []*medusa.BackupNode{{Host: "host1", Tokens: []int64{1}, Datacenter: "dc1", Rack: "rack1"}},
+		}
+	}
+
+	tests := []struct {
+		name             string
+		pods             int
+		failures         int
+		failureMessage   string
+		failureErr       error
+		emptyAnswer      bool
+		summaries        []*medusa.BackupSummary
+		reconciles       int
+		expectErr        bool
+		expectBackup     bool
+		expectFinishTime bool
+	}{
+		{
+			name: "retries after a transient failure", pods: 1, failures: 1,
+			summaries:  []*medusa.BackupSummary{summaryOf(backupName)},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: false,
+		},
+		{
+			name: "creates the backup on the retry", pods: 1, failures: 1,
+			summaries:  []*medusa.BackupSummary{summaryOf(backupName)},
+			reconciles: 2, expectErr: false, expectBackup: true, expectFinishTime: true,
+		},
+		{
+			name: "tolerates a pod that cannot be queried", pods: 2, failures: 1,
+			summaries:  []*medusa.BackupSummary{summaryOf(backupName)},
+			reconciles: 1, expectErr: false, expectBackup: true, expectFinishTime: true,
+		},
+		{
+			// the job is finished because retrying cannot help, but the error is still
+			// reported so that it does not go unnoticed
+			name: "finishes when the summary is genuinely absent", pods: 1, failures: 0,
+			summaries:  []*medusa.BackupSummary{summaryOf("some-other-backup")},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: true,
+		},
+		{
+			// only the backup being absent is terminal, not any failure that happens to
+			// mention something not existing
+			name: "retries when another thing does not exist", pods: 1, failures: 1,
+			failureMessage: "failed to get backup: the specified bucket does not exist",
+			summaries:      []*medusa.BackupSummary{summaryOf(backupName)},
+			reconciles:     1, expectErr: true, expectBackup: false, expectFinishTime: false,
+		},
+		{
+			// only a backup that every pod reports as absent ends the job
+			name: "retries when absent on one pod but another cannot be queried", pods: 2, failures: 1,
+			summaries:  []*medusa.BackupSummary{summaryOf("some-other-backup")},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: false,
+		},
+		{
+			name: "finishes when every pod reports the backup absent", pods: 2, failures: 0,
+			summaries:  []*medusa.BackupSummary{summaryOf("some-other-backup")},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: true,
+		},
+		{
+			name: "finishes when Medusa answers NOT_FOUND", pods: 1, failures: 1,
+			failureErr: fmt.Errorf("failed to get backup %s: %w", backupName, status.Error(codes.NotFound, "no such backup")),
+			summaries:  []*medusa.BackupSummary{summaryOf(backupName)},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: true,
+		},
+		{
+			// an empty answer does not say that the backup is absent
+			name: "retries when the summary is empty", pods: 1, emptyAnswer: true,
+			summaries:  []*medusa.BackupSummary{summaryOf(backupName)},
+			reconciles: 1, expectErr: true, expectBackup: false, expectFinishTime: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, cassdcapi.AddToScheme(scheme))
+			require.NoError(t, api.AddToScheme(scheme))
+
+			dc := &cassdcapi.CassandraDatacenter{ObjectMeta: metav1.ObjectMeta{Name: "dc1", Namespace: "test", UID: "dc1"}}
+			objects := []client.Object{dc}
+			finished := make([]string, 0, tt.pods)
+			for i := 0; i < tt.pods; i++ {
+				podName := fmt.Sprintf("pod%d", i)
+				objects = append(objects, &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: dc.Namespace, Labels: dc.GetDatacenterLabels()},
+				})
+				finished = append(finished, podName)
+			}
+			job := &api.MedusaBackupJob{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      backupName,
+					Namespace: dc.Namespace,
+					OwnerReferences: []metav1.OwnerReference{
+						{APIVersion: cassdcapi.GroupVersion.String(), Kind: "CassandraDatacenter", Name: dc.Name, UID: dc.UID},
+					},
+				},
+				Spec:   api.MedusaBackupJobSpec{CassandraDatacenter: dc.Name},
+				Status: api.MedusaBackupJobStatus{StartTime: metav1.Now(), Finished: finished},
+			}
+			objects = append(objects, job)
+
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(&api.MedusaBackupJob{}, &api.MedusaBackup{}).
+				Build()
+			factory := &flakyMedusaClientFactory{
+				summaries:      tt.summaries,
+				failures:       tt.failures,
+				failureMessage: tt.failureMessage,
+				failureErr:     tt.failureErr,
+				emptyAnswer:    tt.emptyAnswer,
+			}
+			r := &MedusaBackupJobReconciler{
+				Client:           c,
+				Scheme:           scheme,
+				ReconcilerConfig: &config.ReconcilerConfig{DefaultDelay: time.Second},
+				ClientFactory:    factory,
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)}
+
+			var err error
+			for i := 0; i < tt.reconciles; i++ {
+				_, err = r.Reconcile(ctx, req)
+			}
+			if tt.expectErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			backup := &api.MedusaBackup{}
+			getErr := c.Get(ctx, req.NamespacedName, backup)
+			if tt.expectBackup {
+				require.NoError(t, getErr, "the MedusaBackup should have been created")
+				require.Equal(t, fakeBackupFileCount, backup.Status.TotalFiles)
+				require.Equal(t, fakeBackupHumanSize, backup.Status.TotalSize)
+			} else {
+				require.True(t, errors.IsNotFound(getErr), "the MedusaBackup should not have been created")
+			}
+
+			updated := &api.MedusaBackupJob{}
+			require.NoError(t, c.Get(ctx, req.NamespacedName, updated))
+			require.Equal(t, tt.expectFinishTime, !updated.Status.FinishTime.IsZero(),
+				"the job must only be marked as finished once it has nothing left to do")
+
+			require.Zero(t, factory.getBackupsCalls, "the summary must be looked up by name, not by listing every backup")
+			for _, name := range factory.getBackupCalls {
+				require.Equal(t, backupName, name)
+			}
+		})
+	}
+}
+
+// A MedusaBackup lookup that fails for a reason other than the object being absent says nothing
+// about whether the object exists, so the job must not be marked as finished.
+func TestMedusaBackupJobKeepsGoingWhenTheBackupLookupFails(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, cassdcapi.AddToScheme(scheme))
+	require.NoError(t, api.AddToScheme(scheme))
+
+	dc := &cassdcapi.CassandraDatacenter{ObjectMeta: metav1.ObjectMeta{Name: "dc1", Namespace: "test", UID: "dc1"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: dc.Namespace, Labels: dc.GetDatacenterLabels()}}
+	job := &api.MedusaBackupJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "backup",
+			Namespace: dc.Namespace,
+			OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: cassdcapi.GroupVersion.String(), Kind: "CassandraDatacenter", Name: dc.Name, UID: dc.UID},
+			},
+		},
+		Spec:   api.MedusaBackupJobSpec{CassandraDatacenter: dc.Name},
+		Status: api.MedusaBackupJobStatus{StartTime: metav1.Now(), Finished: []string{pod.Name}},
+	}
+
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(dc, pod, job).
+		WithStatusSubresource(&api.MedusaBackupJob{}, &api.MedusaBackup{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*api.MedusaBackup); ok {
+					return errors.NewInternalError(fmt.Errorf("the API server is unhappy"))
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+
+	summary := &medusa.BackupSummary{BackupName: job.Name, Status: medusa.StatusType_SUCCESS}
+	r := &MedusaBackupJobReconciler{
+		Client:           c,
+		Scheme:           scheme,
+		ReconcilerConfig: &config.ReconcilerConfig{DefaultDelay: time.Second},
+		ClientFactory:    &flakyMedusaClientFactory{summaries: []*medusa.BackupSummary{summary}},
+	}
+
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)})
+	require.Error(t, err, "the failed lookup must be reported")
+
+	updated := &api.MedusaBackupJob{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(job), updated))
+	require.True(t, updated.Status.FinishTime.IsZero(), "the job must stay reconcilable")
+}
+
+// A MedusaBackup that was created but whose status could not be written must get its status on
+// the retry, not be taken as complete.
+func TestMedusaBackupJobCompletesBackupStatusOnRetry(t *testing.T) {
+	ctx := t.Context()
+	scheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(scheme))
+	require.NoError(t, cassdcapi.AddToScheme(scheme))
+	require.NoError(t, api.AddToScheme(scheme))
+
+	dc := &cassdcapi.CassandraDatacenter{ObjectMeta: metav1.ObjectMeta{Name: "dc1", Namespace: "test", UID: "dc1"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: dc.Namespace, Labels: dc.GetDatacenterLabels()}}
+	job := &api.MedusaBackupJob{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "backup",
+			Namespace: dc.Namespace,
+			OwnerReferences: []metav1.OwnerReference{
+				{APIVersion: cassdcapi.GroupVersion.String(), Kind: "CassandraDatacenter", Name: dc.Name, UID: dc.UID},
+			},
+		},
+		Spec:   api.MedusaBackupJobSpec{CassandraDatacenter: dc.Name},
+		Status: api.MedusaBackupJobStatus{StartTime: metav1.Now(), Finished: []string{pod.Name}},
+	}
+
+	patchFailures := 1
+	c := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(dc, pod, job).
+		WithStatusSubresource(&api.MedusaBackupJob{}, &api.MedusaBackup{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				if _, ok := obj.(*api.MedusaBackup); ok && patchFailures > 0 {
+					patchFailures--
+					return errors.NewInternalError(fmt.Errorf("the API server is unhappy"))
+				}
+				return cl.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+			},
+		}).
+		Build()
+
+	summary := &medusa.BackupSummary{
+		BackupName:   job.Name,
+		TotalObjects: fakeBackupFileCount,
+		TotalSize:    fakeBackupByteSize,
+		Status:       medusa.StatusType_SUCCESS,
+		Nodes:        []*medusa.BackupNode{{Host: "host1", Tokens: []int64{1}, Datacenter: "dc1", Rack: "rack1"}},
+	}
+	r := &MedusaBackupJobReconciler{
+		Client:           c,
+		Scheme:           scheme,
+		ReconcilerConfig: &config.ReconcilerConfig{DefaultDelay: time.Second},
+		ClientFactory:    &flakyMedusaClientFactory{summaries: []*medusa.BackupSummary{summary}},
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)}
+
+	_, err := r.Reconcile(ctx, req)
+	require.Error(t, err, "the failed status patch must be reported")
+	updated := &api.MedusaBackupJob{}
+	require.NoError(t, c.Get(ctx, req.NamespacedName, updated))
+	require.True(t, updated.Status.FinishTime.IsZero(), "the job must stay reconcilable")
+
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	backup := &api.MedusaBackup{}
+	require.NoError(t, c.Get(ctx, req.NamespacedName, backup))
+	require.False(t, backup.Status.FinishTime.IsZero(), "the retry must fill in the status")
+	require.Equal(t, fakeBackupFileCount, backup.Status.TotalFiles)
+	require.Equal(t, fakeBackupHumanSize, backup.Status.TotalSize)
+	require.Len(t, backup.Status.Nodes, 1)
+	require.Equal(t, medusa.StatusType_SUCCESS.String(), backup.Status.Status)
+
+	require.NoError(t, c.Get(ctx, req.NamespacedName, updated))
+	require.False(t, updated.Status.FinishTime.IsZero(), "the job finishes once the backup is complete")
+}
+
+// A pod whose backup Medusa doesn't know yet stays in progress during the grace period, and fails after it.
+func TestMedusaBackupJobNotFoundGracePeriod(t *testing.T) {
+	tests := []struct {
+		name         string
+		startedAgo   time.Duration
+		wantProgress []string
+		wantFailed   []string
+	}{
+		{name: "within the grace period", startedAgo: time.Minute, wantProgress: []string{"pod1"}},
+		{name: "after the grace period", startedAgo: DefaultBackupNotFoundGracePeriod + time.Minute, wantFailed: []string{"pod1"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			scheme := runtime.NewScheme()
+			require.NoError(t, corev1.AddToScheme(scheme))
+			require.NoError(t, cassdcapi.AddToScheme(scheme))
+			require.NoError(t, api.AddToScheme(scheme))
+			dc := &cassdcapi.CassandraDatacenter{ObjectMeta: metav1.ObjectMeta{Name: "dc1", Namespace: "test", UID: "dc1"}}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod1", Namespace: dc.Namespace, Labels: dc.GetDatacenterLabels()},
+				Status:     corev1.PodStatus{PodIP: getPodIpAddress(0, dc.Name)},
+			}
+			job := &api.MedusaBackupJob{
+				ObjectMeta: metav1.ObjectMeta{Name: missingBackupName, Namespace: dc.Namespace, OwnerReferences: []metav1.OwnerReference{{APIVersion: cassdcapi.GroupVersion.String(), Kind: "CassandraDatacenter", Name: dc.Name, UID: dc.UID}}},
+				Spec:       api.MedusaBackupJobSpec{CassandraDatacenter: dc.Name},
+				Status: api.MedusaBackupJobStatus{
+					StartTime:  metav1.NewTime(time.Now().Add(-tt.startedAgo)),
+					InProgress: []string{pod.Name},
+				},
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(dc, pod, job).WithStatusSubresource(&api.MedusaBackupJob{}).Build()
+			r := &MedusaBackupJobReconciler{
+				Client:           c,
+				Scheme:           scheme,
+				ReconcilerConfig: &config.ReconcilerConfig{DefaultDelay: time.Second},
+				ClientFactory:    NewMedusaClientFactory(),
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(job)}
+
+			result, err := r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, reconcile.Result{RequeueAfter: time.Second}, result)
+
+			updated := &api.MedusaBackupJob{}
+			require.NoError(t, c.Get(ctx, req.NamespacedName, updated))
+			require.ElementsMatch(t, tt.wantProgress, updated.Status.InProgress)
+			require.ElementsMatch(t, tt.wantFailed, updated.Status.Failed)
+			require.Empty(t, updated.Status.Finished)
 		})
 	}
 }

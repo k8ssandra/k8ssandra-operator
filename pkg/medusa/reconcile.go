@@ -26,7 +26,7 @@ import (
 )
 
 const (
-	DefaultMedusaPort            = 50051
+	DefaultMedusaPort            = api.DefaultGrpcPort
 	DefaultProbeInitialDelay     = 10
 	DefaultProbeTimeout          = 1
 	DefaultProbePeriod           = 10
@@ -45,9 +45,19 @@ const (
 
 	CredentialsTypeRoleBased = "role-based"
 
+	medusaConfigFile = "medusa.ini"
+	// MedusaPitrConfigKey holds the configuration mounted as medusa.ini by PITR-enabled pods.
+	MedusaPitrConfigKey = "medusa-pitr.ini"
+
 	MedusaClientSecretNameAnnotation = "medusa.k8ssandra.io/grpc-client-secret-name"
 	MedusaServerNameAnnotation       = "medusa.k8ssandra.io/grpc-server-name"
 	MedusaGRPCPortAnnotation         = "medusa.k8ssandra.io/grpc-port"
+
+	// MedusaTaskConcurrencyAnnotation sets how many Cassandra pods a purge or prepare_restore MedusaTask runs on at the
+	// same time: TaskConcurrencyAll, TaskConcurrencyRack or TaskConcurrencyPod. It is read from the MedusaTask, copied
+	// from a MedusaBackupSchedule to the purge tasks it creates, and copied from the K8ssandraCluster to the purge
+	// schedules the operator creates.
+	MedusaTaskConcurrencyAnnotation = "medusa.k8ssandra.io/task-concurrency"
 
 	// MedusaPitrHashAnnotation is set on the Cassandra pod template to a hash of spec.medusa.pitr.
 	// Medusa arms commit log archiving at pod start only, so a change to the hash rolls the pods.
@@ -178,6 +188,14 @@ func CreateMedusaIni(kc *k8ss.K8ssandraCluster, dcConfig *cassandra.DatacenterCo
     tls_cert = /etc/certificates/grpc-server-certs/tls.crt
     tls_key = /etc/certificates/grpc-server-certs/tls.key
 	{{- end }}
+
+    [monitoring]
+    prometheus_port = {{ .Spec.Medusa.ServiceProperties.MetricsPortOrDefault }}
+    {{- if .Spec.Medusa.ServiceProperties.MetricsTLSEnabled }}
+    prometheus_tls_cert = /etc/certificates/grpc-server-certs/tls.crt
+    prometheus_tls_key = /etc/certificates/grpc-server-certs/tls.key
+    prometheus_ca_cert = /etc/certificates/grpc-server-certs/ca.crt
+    {{- end }}
     {{- if and .Spec.Medusa.Pitr .Spec.Medusa.Pitr.Enabled }}
 
     [pitr]
@@ -235,16 +253,21 @@ func CreateMedusaIni(kc *k8ss.K8ssandraCluster, dcConfig *cassandra.DatacenterCo
 	return medusaConfig
 }
 
-func CreateMedusaConfigMap(namespace, k8cName, medusaIni string) *corev1.ConfigMap {
-	return &corev1.ConfigMap{
+func CreateMedusaConfigMap(namespace string, kc *k8ss.K8ssandraCluster, dcConfig *cassandra.DatacenterConfig) *corev1.ConfigMap {
+	configMap := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("%s-medusa", k8cName),
+			Name:      fmt.Sprintf("%s-medusa", kc.SanitizedName()),
 			Namespace: namespace,
 		},
-		Data: map[string]string{
-			"medusa.ini": medusaIni,
-		},
+		Data: map[string]string{},
 	}
+	if pitr := kc.Spec.Medusa.Pitr; pitr != nil && pitr.Enabled {
+		configMap.Data[MedusaPitrConfigKey] = CreateMedusaIni(kc, dcConfig)
+		kc = kc.DeepCopy()
+		kc.Spec.Medusa.Pitr = nil
+	}
+	configMap.Data[medusaConfigFile] = CreateMedusaIni(kc, dcConfig)
+	return configMap
 }
 
 // CassandraUserSecretName gets the cassandra user secret name from the medusa spec or generate one
@@ -396,6 +419,11 @@ func CreateMedusaMainContainer(dcConfig *cassandra.DatacenterConfig, medusaSpec 
 		{
 			Name:          "grpc",
 			ContainerPort: int32(grpcPort),
+			Protocol:      "TCP",
+		},
+		{
+			Name:          "metrics",
+			ContainerPort: int32(medusaSpec.ServiceProperties.MetricsPortOrDefault()),
 			Protocol:      "TCP",
 		},
 	}
@@ -586,16 +614,18 @@ func GenerateMedusaVolumes(dcConfig *cassandra.DatacenterConfig, medusaSpec *api
 	var newVolumes []medusaVolume
 
 	// Medusa config volume, containing medusa.ini
-	configVolumeIndex, found := cassandra.FindVolume(&dcConfig.PodTemplateSpec, fmt.Sprintf("%s-medusa", k8cName))
+	configMapName := fmt.Sprintf("%s-medusa", k8cName)
+	configVolumeIndex, found := cassandra.FindVolume(&dcConfig.PodTemplateSpec, configMapName)
 	configVolume := &corev1.Volume{
-		Name: fmt.Sprintf("%s-medusa", k8cName),
+		Name: configMapName,
 		VolumeSource: corev1.VolumeSource{
 			ConfigMap: &corev1.ConfigMapVolumeSource{
-				LocalObjectReference: corev1.LocalObjectReference{
-					Name: fmt.Sprintf("%s-medusa", k8cName),
-				},
+				LocalObjectReference: corev1.LocalObjectReference{Name: configMapName},
 			},
 		},
+	}
+	if pitr := medusaSpec.Pitr; pitr != nil && pitr.Enabled {
+		configVolume.ConfigMap.Items = []corev1.KeyToPath{{Key: MedusaPitrConfigKey, Path: medusaConfigFile}}
 	}
 
 	newVolumes = append(newVolumes, medusaVolume{

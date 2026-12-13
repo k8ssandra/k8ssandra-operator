@@ -1,0 +1,7 @@
+{{- $destination := .Destination -}}
+{{- /* Resolve relative Markdown file links to page URLs when building the site. */ -}}
+{{- if findRE `^\.\.?/[^?#]+\.md(#.*)?$` $destination -}}
+  {{- $destination = relref .Page $destination -}}
+{{- end -}}
+<a href="{{ $destination }}"{{ with .Title }} title="{{ . }}"{{ end }}>{{ .Text }}</a>
+{{- /**/ -}}
