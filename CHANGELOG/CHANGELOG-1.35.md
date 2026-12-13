@@ -15,6 +15,8 @@ When cutting a new release, update the `unreleased` heading to the tag being gen
 
 ## unreleased
 
+* [ENHANCEMENT] Require explicit authorization and destination ownership for ReplicatedSecret operations
+
 ## v1.35.0 - 2026-12-07
 
 * [CHANGE] Update cass-operator to v1.33.2 (Helm chart 0.68.2) and k8ssandra-client to v0.9.5

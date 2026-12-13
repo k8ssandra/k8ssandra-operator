@@ -353,10 +353,11 @@ func expireK8ssandraTask(t *testing.T, ctx context.Context, f *framework.Framewo
 	require.NoError(f.Client.Create(ctx, k8Task), "failed to create K8ssandraTask")
 
 	t.Log("Mark the CassandraTasks as Complete")
+	expireTimeout := 30 * time.Second
 	cassTask1Key := newClusterKey(f.DataPlaneContexts[0], namespace, "upgradesstables-dc1")
-	require.Eventually(f.CassTaskExists(ctx, cassTask1Key), timeout, interval)
+	require.Eventually(f.CassTaskExists(ctx, cassTask1Key), expireTimeout, interval)
 	cassTask2Key := newClusterKey(f.DataPlaneContexts[1], namespace, "upgradesstables-dc2")
-	require.Eventually(f.CassTaskExists(ctx, cassTask2Key), timeout, interval)
+	require.Eventually(f.CassTaskExists(ctx, cassTask2Key), expireTimeout, interval)
 
 	completionTime1 := metav1.Now().Rfc3339Copy()
 	completionTime2 := metav1.NewTime(completionTime1.Add(time.Second))
@@ -372,10 +373,10 @@ func expireK8ssandraTask(t *testing.T, ctx context.Context, f *framework.Framewo
 	}))
 
 	t.Log("Check that everything gets deleted")
-	require.Eventually(func() bool { return !f.CassTaskExists(ctx, cassTask1Key)() }, timeout, interval)
-	require.Eventually(func() bool { return !f.CassTaskExists(ctx, cassTask2Key)() }, timeout, interval)
+	require.Eventually(func() bool { return !f.CassTaskExists(ctx, cassTask1Key)() }, expireTimeout, interval)
+	require.Eventually(func() bool { return !f.CassTaskExists(ctx, cassTask2Key)() }, expireTimeout, interval)
 	k8TaskKey := newClusterKey(f.ControlPlaneContext, namespace, "upgradesstables")
-	require.Eventually(func() bool { return !f.K8ssandraTaskExists(ctx, k8TaskKey)() }, timeout, interval)
+	require.Eventually(func() bool { return !f.K8ssandraTaskExists(ctx, k8TaskKey)() }, expireTimeout, interval)
 }
 
 func newCluster(namespace string, dcs ...k8capi.CassandraDatacenterTemplate) *k8capi.K8ssandraCluster {

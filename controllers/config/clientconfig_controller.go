@@ -137,6 +137,10 @@ func (r *ClientConfigReconciler) InitClientConfigs(ctx context.Context, mgr ctrl
 
 	additionalClusters := make([]cluster.Cluster, 0, len(clientConfigs))
 
+	if err := validateUniqueClientConfigContexts(clientConfigs); err != nil {
+		return nil, err
+	}
+
 	// TODO Secret could point to multiple clientConfigs. Shouldn't matter in our current use-case
 	r.secretFilter = make(map[types.NamespacedName]types.NamespacedName, len(clientConfigs))
 
@@ -152,6 +156,27 @@ func (r *ClientConfigReconciler) InitClientConfigs(ctx context.Context, mgr ctrl
 	logger.V(1).Info(fmt.Sprintf("Finished initializing %d client configs", len(clientConfigs)))
 
 	return additionalClusters, nil
+}
+
+func validateUniqueClientConfigContexts(clientConfigs []configapi.ClientConfig) error {
+	contextOwners := make(map[string]types.NamespacedName, len(clientConfigs))
+	for _, clientConfig := range clientConfigs {
+		contextName := clientConfig.GetContextName()
+		key := types.NamespacedName{
+			Name:      clientConfig.Name,
+			Namespace: clientConfig.Namespace,
+		}
+		if previous, found := contextOwners[contextName]; found {
+			return fmt.Errorf(
+				"ClientConfigs %s and %s resolve to duplicate context name %q",
+				previous,
+				key,
+				contextName,
+			)
+		}
+		contextOwners[contextName] = key
+	}
+	return nil
 }
 
 func calculateHashes(ctx context.Context, anyClient client.Client, clientCfg configapi.ClientConfig) (string, string, error) {
@@ -214,7 +239,11 @@ func (r *ClientConfigReconciler) initAdditionalClusterConfig(ctx context.Context
 		return nil, err
 	}
 
-	r.ClientCache.AddClient(cCfg.GetContextName(), c.GetClient())
+	var mappings []configapi.SecretReplicationNamespaceMapping
+	if cCfg.Spec.SecretReplication != nil {
+		mappings = cCfg.Spec.SecretReplication.NamespaceMappings
+	}
+	r.ClientCache.AddClientWithSecretReplicationPolicy(cCfg.GetContextName(), c.GetClient(), mappings)
 
 	err = mgr.Add(c)
 	if err != nil {

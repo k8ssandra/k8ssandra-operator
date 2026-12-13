@@ -112,6 +112,14 @@ func insertClientConfig(ctx context.Context, localClient client.Client, namespac
 			KubeConfigSecret: corev1.LocalObjectReference{
 				Name: secretName,
 			},
+			SecretReplication: &configapi.SecretReplicationPolicy{
+				NamespaceMappings: []configapi.SecretReplicationNamespaceMapping{
+					{
+						SourceNamespace: namespace,
+						TargetNamespace: "remote-target",
+					},
+				},
+			},
 		},
 	}
 
@@ -132,6 +140,8 @@ func testInitClientConfigs(t *testing.T, ctx context.Context, f *framework.Frame
 	clusters, err := reconciler.InitClientConfigs(ctx, usedMgr, namespace)
 	assert.NoError(err)
 	assert.Equal(1, len(clusters))
+	assert.True(reconciler.ClientCache.IsSecretReplicationAllowed("envtest", namespace, "remote-target"))
+	assert.False(reconciler.ClientCache.IsSecretReplicationAllowed("envtest", namespace, "other"))
 
 	secretKey := types.NamespacedName{Namespace: namespace, Name: secret.Name}
 	clientConfigKey := types.NamespacedName{Namespace: namespace, Name: clientConfig.Name}
@@ -256,4 +266,25 @@ func testSecretDeletion(t *testing.T, ctx context.Context, f *framework.Framewor
 	assert.Eventually(func() bool {
 		return cancelCalls > currentCount
 	}, timeout, interval)
+}
+
+func TestValidateUniqueClientConfigContexts(t *testing.T) {
+	configs := []configapi.ClientConfig{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: "operators"},
+			Spec:       configapi.ClientConfigSpec{ContextName: "data-plane"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "second", Namespace: "operators"},
+			Spec:       configapi.ClientConfigSpec{ContextName: "data-plane"},
+		},
+	}
+
+	err := validateUniqueClientConfigContexts(configs)
+
+	assert.EqualError(
+		t,
+		err,
+		`ClientConfigs operators/first and operators/second resolve to duplicate context name "data-plane"`,
+	)
 }

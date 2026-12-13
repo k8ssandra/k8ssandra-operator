@@ -69,12 +69,47 @@ func (s *SecretSyncController) Reconcile(ctx context.Context, req ctrl.Request) 
 		logger.Error(err, "Failed to get replicated secret", "ReplicatedSecret", req.NamespacedName)
 		return reconcile.Result{}, err
 	}
+
+	if err := api.ValidateReplicatedSecret(rsec); err != nil ||
+		rsec.UID == "" ||
+		!api.HasValidReplicatedSecretSpecHash(rsec) {
+		s.selectorMutex.Lock()
+		delete(s.selectors, req.NamespacedName)
+		s.selectorMutex.Unlock()
+
+		logger.Info(
+			"ReplicatedSecret is not authorized; skipping all Secret access",
+			"ReplicatedSecret",
+			req.NamespacedName,
+			"validationError",
+			err,
+		)
+		if rsec.GetDeletionTimestamp() != nil &&
+			controllerutil.ContainsFinalizer(rsec, replicatedResourceFinalizer) {
+			controllerutil.RemoveFinalizer(rsec, replicatedResourceFinalizer)
+			if err := localClient.Update(ctx, rsec); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{}, nil
+	}
+
 	// Deletion and finalizer logic
 	if rsec.GetDeletionTimestamp() != nil {
 		if controllerutil.ContainsFinalizer(rsec, replicatedResourceFinalizer) {
 			logger.Info("Cleaning up all the replicated resources", "ReplicatedSecret", req.NamespacedName)
 			for _, target := range rsec.Spec.ReplicationTargets {
 				logger.Info("Deleting secrets for ReplicationTarget", "Target", target)
+				if !s.isRemoteTargetAllowed(rsec, target) {
+					logger.Info(
+						"Skipping cleanup for unauthorized remote replication route",
+						"ReplicatedSecret",
+						req.NamespacedName,
+						"Target",
+						target,
+					)
+					continue
+				}
 				// Only replicate to clusters that are in the ReplicatedSecret's context
 				remoteClient, err := s.ClientCache.GetRemoteClient(target.K8sContextName)
 				if err != nil {
@@ -96,6 +131,17 @@ func (s *SecretSyncController) Reconcile(ctx context.Context, req ctrl.Request) 
 			}
 		}
 		return ctrl.Result{}, nil
+	}
+
+	for _, target := range rsec.Spec.ReplicationTargets {
+		if !s.isRemoteTargetAllowed(rsec, target) {
+			return ctrl.Result{}, fmt.Errorf(
+				"remote Secret replication route %q -> %q is not allowed for context %q",
+				rsec.Namespace,
+				api.ResolveReplicationTargetNamespace(rsec.Namespace, target),
+				target.K8sContextName,
+			)
+		}
 	}
 
 	if !controllerutil.ContainsFinalizer(rsec, replicatedResourceFinalizer) {
@@ -141,6 +187,15 @@ func (s *SecretSyncController) Reconcile(ctx context.Context, req ctrl.Request) 
 	rsec.Status.Conditions = make([]api.ReplicationCondition, 0, len(rsec.Spec.ReplicationTargets))
 
 	for _, target := range rsec.Spec.ReplicationTargets {
+		if !s.isRemoteTargetAllowed(rsec, target) {
+			return ctrl.Result{}, fmt.Errorf(
+				"remote Secret replication route %q -> %q is not allowed for context %q",
+				rsec.Namespace,
+				api.ResolveReplicationTargetNamespace(rsec.Namespace, target),
+				target.K8sContextName,
+			)
+		}
+
 		// Even if ReplicationTarget includes local client - remove it (it will cause errors)
 		// Only replicate to clusters that are in the ReplicatedSecret's context
 		var remoteClient client.Client
@@ -187,64 +242,176 @@ func (s *SecretSyncController) Reconcile(ctx context.Context, req ctrl.Request) 
 	return ctrl.Result{}, err
 }
 
+func (s *SecretSyncController) isRemoteTargetAllowed(
+	replicatedSecret *api.ReplicatedSecret,
+	target api.ReplicationTarget,
+) bool {
+	if target.K8sContextName == "" {
+		return true
+	}
+	return s.ClientCache.IsSecretReplicationAllowed(
+		target.K8sContextName,
+		replicatedSecret.Namespace,
+		api.ResolveReplicationTargetNamespace(replicatedSecret.Namespace, target),
+	)
+}
+
 // syncSecretsToTarget syncs a list of secrets to a specific replication target
 func (s *SecretSyncController) syncSecretsToTarget(ctx context.Context, secrets []corev1.Secret, rsec *api.ReplicatedSecret, target api.ReplicationTarget, remoteClient client.Client, logger logr.Logger) error {
+	namespace := api.ResolveReplicationTargetNamespace(rsec.Namespace, target)
 	for i := range secrets {
-		sec := &secrets[i]
-		// If the secret would be created in the same target namespace with the same labels, skip and warn.
-		isInf, err := wouldBeInfinite(*sec, *rsec, target)
-		if err != nil {
-			logger.Error(err, "failed to check infinite replication", "Secret", "TargetContext", target)
+		if err := s.syncSecretToTarget(ctx, &secrets[i], rsec, target, namespace, remoteClient, logger); err != nil {
 			return err
 		}
-		if isInf {
-			logger.Info("warning: secret would be infinite, bailing", "Secret", sec.Name, "TargetContext", target)
-			continue
-		}
-		namespace := ""
-		if target.Namespace == "" {
-			namespace = sec.Namespace
-		} else {
-			namespace = target.Namespace
-		}
-		fetchedSecret := &corev1.Secret{}
-		if err = remoteClient.Get(ctx, types.NamespacedName{Name: getPrefixedSecretName(target.TargetPrefix, sec.Name), Namespace: namespace}, fetchedSecret); err != nil {
-			if errors.IsNotFound(err) {
-				logger.Info("Copying secret to target cluster", "Secret", sec.Name, "TargetContext", target)
-				// Create it
-				copiedSecret := sec.DeepCopy()
-				copiedSecret.Namespace = namespace
-				copiedSecret.ResourceVersion = ""
-				copiedSecret.OwnerReferences = []metav1.OwnerReference{}
-				copiedSecret.Finalizers = []string{}
-				copiedSecret.Name = getPrefixedSecretName(target.TargetPrefix, sec.Name)
-				copiedSecret.Labels = calculateTargetLabels(copiedSecret.Labels, target, rsec.Namespace, rsec.Name)
-				if err = remoteClient.Create(ctx, copiedSecret); err != nil {
-					logger.Error(err, "Failed to sync secret to target cluster", "Secret", copiedSecret.Name, "TargetContext", target)
-					return err
-				}
-				continue
-			}
-			logger.Error(err, "Failed to fetch secret from target cluster", "Secret", fetchedSecret.Name, "TargetContext", target)
-			return err
-		}
+	}
+	return nil
+}
 
-		if fetchedSecret.Immutable != nil && *fetchedSecret.Immutable {
-			err := fmt.Errorf("target secret is immutable")
-			logger.Error(err, "Failed to modify target secret, secret is set to immutable", "Secret", fetchedSecret.Name, "TargetContext", target)
-			return err
-		}
+func (s *SecretSyncController) syncSecretToTarget(
+	ctx context.Context,
+	sec *corev1.Secret,
+	rsec *api.ReplicatedSecret,
+	target api.ReplicationTarget,
+	namespace string,
+	remoteClient client.Client,
+	logger logr.Logger,
+) error {
+	isInfinite, err := wouldBeInfinite(*sec, *rsec, target)
+	if err != nil {
+		logger.Error(err, "failed to check infinite replication", "Secret", "TargetContext", target)
+		return err
+	}
+	if isInfinite {
+		logger.Info("warning: secret would be infinite, bailing", "Secret", sec.Name, "TargetContext", target)
+		return nil
+	}
 
-		if requiresUpdate(sec, fetchedSecret) {
-			logger.Info("Modifying secret in target cluster", "Secret", sec.Name, "TargetContext", target)
-			syncSecrets(sec, fetchedSecret, target, rsec.Namespace, rsec.Name)
-			copiedSecret := fetchedSecret.DeepCopy()
-			copiedSecret.Name = getPrefixedSecretName(target.TargetPrefix, sec.Name)
-			if err = remoteClient.Update(ctx, copiedSecret); err != nil {
-				logger.Error(err, "Failed to sync target secret for matching payloads", "Secret", fetchedSecret.Name, "TargetContext", target)
-				return err
-			}
-		}
+	fetchedSecret, found, err := getDestinationSecret(ctx, sec, target, namespace, remoteClient, logger)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return createDestinationSecret(ctx, sec, rsec, target, namespace, remoteClient, logger)
+	}
+	if !destinationOwnedBy(fetchedSecret, rsec) {
+		return adoptDestinationSecret(ctx, sec, fetchedSecret, rsec, target, remoteClient, logger)
+	}
+	return updateOwnedDestinationSecret(ctx, sec, fetchedSecret, rsec, target, remoteClient, logger)
+}
+
+func getDestinationSecret(
+	ctx context.Context,
+	sec *corev1.Secret,
+	target api.ReplicationTarget,
+	namespace string,
+	remoteClient client.Client,
+	logger logr.Logger,
+) (*corev1.Secret, bool, error) {
+	fetchedSecret := &corev1.Secret{}
+	key := types.NamespacedName{
+		Name:      getPrefixedSecretName(target.TargetPrefix, sec.Name),
+		Namespace: namespace,
+	}
+	err := remoteClient.Get(ctx, key, fetchedSecret)
+	if errors.IsNotFound(err) {
+		return fetchedSecret, false, nil
+	}
+	if err != nil {
+		logger.Error(err, "Failed to fetch secret from target cluster", "Secret", fetchedSecret.Name, "TargetContext", target)
+		return nil, false, err
+	}
+	return fetchedSecret, true, nil
+}
+
+func createDestinationSecret(
+	ctx context.Context,
+	sec *corev1.Secret,
+	rsec *api.ReplicatedSecret,
+	target api.ReplicationTarget,
+	namespace string,
+	remoteClient client.Client,
+	logger logr.Logger,
+) error {
+	logger.Info("Copying secret to target cluster", "Secret", sec.Name, "TargetContext", target)
+	copiedSecret := sec.DeepCopy()
+	copiedSecret.Namespace = namespace
+	copiedSecret.ResourceVersion = ""
+	copiedSecret.OwnerReferences = []metav1.OwnerReference{}
+	copiedSecret.Finalizers = []string{}
+	copiedSecret.Name = getPrefixedSecretName(target.TargetPrefix, sec.Name)
+	copiedSecret.Labels = calculateTargetLabels(copiedSecret.Labels, target, rsec.Namespace, rsec.Name)
+	setDestinationOwnership(copiedSecret, rsec)
+	if err := remoteClient.Create(ctx, copiedSecret); err != nil {
+		logger.Error(err, "Failed to sync secret to target cluster", "Secret", copiedSecret.Name, "TargetContext", target)
+		return err
+	}
+	return nil
+}
+
+func adoptDestinationSecret(
+	ctx context.Context,
+	sec, fetchedSecret *corev1.Secret,
+	rsec *api.ReplicatedSecret,
+	target api.ReplicationTarget,
+	remoteClient client.Client,
+	logger logr.Logger,
+) error {
+	if destinationClaimsOtherReplicatedSecret(fetchedSecret, rsec) ||
+		!destinationMatchesReplicationSelector(fetchedSecret, rsec) {
+		return fmt.Errorf(
+			"refusing to overwrite Secret %s/%s not owned by ReplicatedSecret %s/%s",
+			fetchedSecret.Namespace,
+			fetchedSecret.Name,
+			rsec.Namespace,
+			rsec.Name,
+		)
+	}
+	logger.Info(
+		"Adopting existing selector-matched secret in target cluster",
+		"Secret",
+		fetchedSecret.Name,
+		"TargetContext",
+		target,
+	)
+	if fetchedSecret.Immutable != nil && *fetchedSecret.Immutable {
+		err := fmt.Errorf("target secret is immutable")
+		logger.Error(err, "Failed to adopt target secret", "Secret", fetchedSecret.Name, "TargetContext", target)
+		return err
+	}
+	syncSecrets(sec, fetchedSecret, target, rsec.Namespace, rsec.Name, rsec.UID)
+	copiedSecret := fetchedSecret.DeepCopy()
+	copiedSecret.Name = getPrefixedSecretName(target.TargetPrefix, sec.Name)
+	if err := remoteClient.Update(ctx, copiedSecret); err != nil {
+		logger.Error(err, "Failed to adopt target secret", "Secret", fetchedSecret.Name, "TargetContext", target)
+		return err
+	}
+	return nil
+}
+
+func updateOwnedDestinationSecret(
+	ctx context.Context,
+	sec, fetchedSecret *corev1.Secret,
+	rsec *api.ReplicatedSecret,
+	target api.ReplicationTarget,
+	remoteClient client.Client,
+	logger logr.Logger,
+) error {
+	if fetchedSecret.Immutable != nil && *fetchedSecret.Immutable {
+		err := fmt.Errorf("target secret is immutable")
+		logger.Error(err, "Failed to modify target secret, secret is set to immutable", "Secret", fetchedSecret.Name, "TargetContext", target)
+		return err
+	}
+	if !requiresUpdate(sec, fetchedSecret) {
+		return nil
+	}
+
+	logger.Info("Modifying secret in target cluster", "Secret", sec.Name, "TargetContext", target)
+	syncSecrets(sec, fetchedSecret, target, rsec.Namespace, rsec.Name, rsec.UID)
+	copiedSecret := fetchedSecret.DeepCopy()
+	copiedSecret.Name = getPrefixedSecretName(target.TargetPrefix, sec.Name)
+	if err := remoteClient.Update(ctx, copiedSecret); err != nil {
+		logger.Error(err, "Failed to sync target secret for matching payloads", "Secret", fetchedSecret.Name, "TargetContext", target)
+		return err
 	}
 	return nil
 }
@@ -255,7 +422,7 @@ func (s *SecretSyncController) cleanupSecretsInTarget(ctx context.Context, rsec 
 	secrets := &corev1.SecretList{}
 	listOption := client.ListOptions{
 		LabelSelector: labels.SelectorFromSet(map[string]string{coreapi.ReplicatedSecretLabel: replicatedSecretLabel(rsec.Namespace, rsec.Name)}),
-		Namespace:     target.Namespace,
+		Namespace:     api.ResolveReplicationTargetNamespace(rsec.Namespace, target),
 	}
 	err := remoteClient.List(ctx, secrets, &listOption)
 	if err != nil {
@@ -264,7 +431,18 @@ func (s *SecretSyncController) cleanupSecretsInTarget(ctx context.Context, rsec 
 
 	for _, deleteObject := range secrets.Items {
 		logger.Info("Checking secret", "Secret", deleteObject.Name, "TargetContext", target)
-		targetNamespace := utils.FirstNonEmptyString(target.Namespace, deleteObject.Namespace)
+		if !destinationOwnedBy(&deleteObject, rsec) {
+			logger.Info(
+				"Skipping secret deletion because ownership does not match",
+				"Secret",
+				deleteObject.Name,
+				"TargetContext",
+				target,
+			)
+			continue
+		}
+
+		targetNamespace := api.ResolveReplicationTargetNamespace(rsec.Namespace, target)
 		sec := &corev1.Secret{}
 		if err := remoteClient.Get(ctx, types.NamespacedName{Name: deleteObject.Name, Namespace: targetNamespace}, sec); err != nil {
 			if errors.IsNotFound(err) {
@@ -275,6 +453,16 @@ func (s *SecretSyncController) cleanupSecretsInTarget(ctx context.Context, rsec 
 			logger.Error(err, "Failed to fetch secret from target cluster", "Secret", deleteObject.Name, "TargetContext", target)
 			return err
 		} else {
+			if !destinationOwnedBy(sec, rsec) {
+				logger.Info(
+					"Skipping secret deletion because current ownership does not match",
+					"Secret",
+					deleteObject.Name,
+					"TargetContext",
+					target,
+				)
+				continue
+			}
 			// Delete the secret if it doesn't have the orphan annotation
 			if val, found := sec.GetAnnotations()[secret.OrphanResourceAnnotation]; found && val == "true" {
 				logger.Info("Skipping secret deletion because it has the orphan annotation", "Secret", deleteObject.Name, "TargetContext", target)
@@ -282,7 +470,7 @@ func (s *SecretSyncController) cleanupSecretsInTarget(ctx context.Context, rsec 
 			}
 			logger.Info("Deleting secrets for", "objectMeta", deleteObject.ObjectMeta,
 				"Cluster", target.K8sContextName)
-			err := remoteClient.Delete(ctx, &deleteObject)
+			err := remoteClient.Delete(ctx, sec)
 			if err != nil {
 				if errors.IsNotFound(err) {
 					logger.Info("Secret does not exist in target cluster, skipping", "Secret", deleteObject.Name, "TargetContext", target)
@@ -322,7 +510,14 @@ func requiresUpdate(source, dest client.Object) bool {
 	return false
 }
 
-func syncSecrets(src, dest *corev1.Secret, target api.ReplicationTarget, replicatedSecretNamespace, replicatedSecretName string) {
+func syncSecrets(
+	src,
+	dest *corev1.Secret,
+	target api.ReplicationTarget,
+	replicatedSecretNamespace,
+	replicatedSecretName string,
+	replicatedSecretUID types.UID,
+) {
 	origMeta := dest.ObjectMeta
 	src.DeepCopyInto(dest)
 	dest.ObjectMeta = origMeta
@@ -352,13 +547,53 @@ func syncSecrets(src, dest *corev1.Secret, target api.ReplicationTarget, replica
 	// TODO: it would be nice at some point in future to remove the DC specific hardcoded stuff and
 	// filter DC specific stuff by setting dropLabels in the replicatedsecret resource.
 	dest.Labels = calculateTargetLabels(dest.Labels, target, replicatedSecretNamespace, replicatedSecretName)
+	dest.Annotations[api.ReplicatedSecretOwnerUIDAnnotation] = string(replicatedSecretUID)
 }
 
 // filterValue verifies the annotation is not something datacenter specific
 // TODO: it would be nice at some point in future to remove the DC specific hardcoded stuff and
 // filter DC specific stuff by setting dropLabels in the replicatedsecret resource.
 func filterValue(key string) bool {
-	return strings.HasPrefix(key, "cassandra.datastax.com/")
+	return strings.HasPrefix(key, "cassandra.datastax.com/") ||
+		key == coreapi.ReplicatedSecretLabel ||
+		key == api.ReplicatedSecretOwnerUIDAnnotation
+}
+
+func setDestinationOwnership(destination *corev1.Secret, replicatedSecret *api.ReplicatedSecret) {
+	if destination.Annotations == nil {
+		destination.Annotations = make(map[string]string)
+	}
+	destination.Annotations[api.ReplicatedSecretOwnerUIDAnnotation] = string(replicatedSecret.UID)
+}
+
+func destinationOwnedBy(destination *corev1.Secret, replicatedSecret *api.ReplicatedSecret) bool {
+	return replicatedSecret.UID != "" &&
+		destination.Labels[coreapi.ReplicatedSecretLabel] ==
+			replicatedSecretLabel(replicatedSecret.Namespace, replicatedSecret.Name) &&
+		destination.Annotations[api.ReplicatedSecretOwnerUIDAnnotation] == string(replicatedSecret.UID)
+}
+
+func destinationMatchesReplicationSelector(destination *corev1.Secret, replicatedSecret *api.ReplicatedSecret) bool {
+	if replicatedSecret.Spec.Selector == nil {
+		return false
+	}
+	selector, err := metav1.LabelSelectorAsSelector(replicatedSecret.Spec.Selector)
+	if err != nil {
+		return false
+	}
+	return selector.Matches(labels.Set(destination.Labels))
+}
+
+func destinationClaimsOtherReplicatedSecret(destination *corev1.Secret, replicatedSecret *api.ReplicatedSecret) bool {
+	expectedLabel := replicatedSecretLabel(replicatedSecret.Namespace, replicatedSecret.Name)
+	if existingLabel, found := destination.Labels[coreapi.ReplicatedSecretLabel]; found && existingLabel != "" && existingLabel != expectedLabel {
+		return true
+	}
+	if ownerUID, found := destination.Annotations[api.ReplicatedSecretOwnerUIDAnnotation]; found &&
+		ownerUID != "" && ownerUID != string(replicatedSecret.UID) {
+		return true
+	}
+	return false
 }
 
 func (s *SecretSyncController) verifyHashAnnotation(ctx context.Context, sec *corev1.Secret) error {
@@ -412,7 +647,13 @@ func (s *SecretSyncController) SetupWithManager(mgr ctrl.Manager, clusters []clu
 	}
 
 	cb := ctrl.NewControllerManagedBy(mgr).
-		For(&api.ReplicatedSecret{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		For(
+			&api.ReplicatedSecret{},
+			builder.WithPredicates(predicate.Or(
+				predicate.GenerationChangedPredicate{},
+				predicate.AnnotationChangedPredicate{},
+			)),
+		).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(toMatchingReplicates))
 
 	for _, c := range clusters {
@@ -441,6 +682,11 @@ func (s *SecretSyncController) initializeCache() error {
 		}
 
 		for _, rsec := range replicatedSecrets.Items {
+			if err := api.ValidateReplicatedSecret(&rsec); err != nil ||
+				rsec.UID == "" ||
+				!api.HasValidReplicatedSecretSpecHash(&rsec) {
+				continue
+			}
 			namespacedName := types.NamespacedName{Name: rsec.Name, Namespace: rsec.Namespace}
 			// Add the new matcher rules also to our cache if not found
 			selector, err := metav1.LabelSelectorAsSelector(rsec.Spec.Selector)

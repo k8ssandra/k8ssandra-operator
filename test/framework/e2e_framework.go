@@ -22,7 +22,9 @@ import (
 	"github.com/k8ssandra/k8ssandra-operator/pkg/encryption"
 
 	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
+	configapi "github.com/k8ssandra/k8ssandra-operator/apis/config/v1beta1"
 	replicationapi "github.com/k8ssandra/k8ssandra-operator/apis/replication/v1alpha1"
+	"github.com/k8ssandra/k8ssandra-operator/pkg/utils"
 	"github.com/k8ssandra/k8ssandra-operator/test/kubectl"
 	"github.com/k8ssandra/k8ssandra-operator/test/kustomize"
 	corev1 "k8s.io/api/core/v1"
@@ -578,16 +580,140 @@ func (f *E2eFramework) DeployK8ssandraOperator(config OperatorDeploymentConfig) 
 	return nil
 }
 
-func (f *E2eFramework) DeployK8sClientConfigs(namespace, srcKubeconfig, destKubeconfig, destContext string) error {
+// AuthorizeSecretReplicationForNamespaces adds exact namespace routes to every ClientConfig in the
+// operator namespace so ReplicatedSecret admission and replication succeed in multi-cluster e2e.
+func (f *E2eFramework) AuthorizeSecretReplicationForNamespaces(ctx context.Context, operatorNamespace string, testNamespaces ...string) error {
+	if len(testNamespaces) == 0 {
+		return nil
+	}
+
+	mappings := secretReplicationNamespaceMappings(testNamespaces)
+	clientConfigList := &configapi.ClientConfigList{}
+	if err := f.Client.List(ctx, clientConfigList, client.InNamespace(operatorNamespace)); err != nil {
+		return fmt.Errorf("list ClientConfigs in %q: %w", operatorNamespace, err)
+	}
+
+	for i := range clientConfigList.Items {
+		cc := clientConfigList.Items[i].DeepCopy()
+		updated, err := f.authorizeSecretReplicationOnClientConfig(ctx, cc, mappings)
+		if err != nil {
+			return err
+		}
+		if updated {
+			f.logger.Info(
+				"Authorized Secret replication routes on ClientConfig",
+				"ClientConfig", cc.Name,
+				"Namespaces", testNamespaces,
+			)
+		}
+	}
+	return nil
+}
+
+func secretReplicationNamespaceMappings(namespaces []string) []configapi.SecretReplicationNamespaceMapping {
+	mappings := make([]configapi.SecretReplicationNamespaceMapping, 0, len(namespaces))
+	for _, namespace := range namespaces {
+		if namespace == "" {
+			continue
+		}
+		mappings = append(mappings, configapi.SecretReplicationNamespaceMapping{
+			SourceNamespace: namespace,
+			TargetNamespace: namespace,
+		})
+	}
+	return mappings
+}
+
+func (f *E2eFramework) authorizeSecretReplicationOnClientConfig(
+	ctx context.Context,
+	cc *configapi.ClientConfig,
+	mappings []configapi.SecretReplicationNamespaceMapping,
+) (bool, error) {
+	if cc.Spec.SecretReplication == nil {
+		cc.Spec.SecretReplication = &configapi.SecretReplicationPolicy{}
+	}
+	changed := addMissingSecretReplicationMappings(&cc.Spec.SecretReplication.NamespaceMappings, mappings)
+
+	secret := &corev1.Secret{}
+	secretKey := types.NamespacedName{
+		Name:      cc.Spec.KubeConfigSecret.Name,
+		Namespace: cc.Namespace,
+	}
+	if err := f.Client.Get(ctx, secretKey, secret); err != nil {
+		return false, fmt.Errorf("get kubeconfig Secret for ClientConfig %q: %w", cc.Name, err)
+	}
+
+	specHash := utils.DeepHashString(cc.Spec)
+	secretHash := utils.DeepHashString(secret.Data)
+	if cc.Annotations == nil {
+		cc.Annotations = make(map[string]string)
+	}
+	missingOrStaleHashes := cc.Annotations[k8ssandraapi.ResourceHashAnnotation] != specHash ||
+		cc.Annotations["k8ssandra.io/secret-hash"] != secretHash
+	if !changed && !missingOrStaleHashes {
+		return false, nil
+	}
+	cc.Annotations[k8ssandraapi.ResourceHashAnnotation] = specHash
+	cc.Annotations["k8ssandra.io/secret-hash"] = secretHash
+
+	if err := f.Client.Update(ctx, cc); err != nil {
+		return false, fmt.Errorf("update ClientConfig %q: %w", cc.Name, err)
+	}
+	return true, nil
+}
+
+func addMissingSecretReplicationMappings(
+	current *[]configapi.SecretReplicationNamespaceMapping,
+	additions []configapi.SecretReplicationNamespaceMapping,
+) bool {
+	changed := false
+	for _, mapping := range additions {
+		if hasSecretReplicationMapping(*current, mapping) {
+			continue
+		}
+		*current = append(*current, mapping)
+		changed = true
+	}
+	return changed
+}
+
+func hasSecretReplicationMapping(
+	mappings []configapi.SecretReplicationNamespaceMapping,
+	candidate configapi.SecretReplicationNamespaceMapping,
+) bool {
+	for _, mapping := range mappings {
+		if mapping.SourceNamespace == candidate.SourceNamespace &&
+			mapping.TargetNamespace == candidate.TargetNamespace {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *E2eFramework) DeployK8sClientConfigs(
+	namespace, srcKubeconfig, destKubeconfig, destContext string,
+	includeSecretReplicationRoutes bool,
+	secretReplicationNamespaces ...string,
+) error {
 	for _, srcContext := range f.DataPlaneContexts {
 		f.logger.Info("Creating ClientConfig", "src-context", srcContext)
-		cmd := exec.Command(
+		args := []string{
 			filepath.Join("..", "..", "scripts", "create-clientconfig.sh"),
 			"--src-kubeconfig", srcKubeconfig,
 			"--dest-kubeconfig", destKubeconfig,
 			"--src-context", srcContext,
 			"--dest-context", destContext,
-			"--namespace", namespace)
+			"--namespace", namespace,
+		}
+		if includeSecretReplicationRoutes {
+			for _, ns := range secretReplicationNamespaces {
+				if ns == "" {
+					continue
+				}
+				args = append(args, "--secret-replication-route", ns+":"+ns)
+			}
+		}
+		cmd := exec.Command(args[0], args[1:]...)
 
 		fmt.Println(cmd)
 

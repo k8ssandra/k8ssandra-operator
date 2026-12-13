@@ -217,14 +217,20 @@ func main() {
 			setupLog.Error(err, "unable to create webhook", "webhook", "K8ssandraCluster")
 			os.Exit(1)
 		}
+		if isSecretReplicationEnabled() {
+			if err = replicationapi.SetupReplicatedSecretWebhookWithManager(mgr, clientCache); err != nil {
+				setupLog.Error(err, "unable to create webhook", "webhook", "ReplicatedSecret")
+				os.Exit(1)
+			}
 
-		if err = (&replicationctrl.SecretSyncController{
-			ReconcilerConfig: reconcilerConfig,
-			ClientCache:      clientCache,
-			WatchNamespaces:  strings.Split(watchNamespace, ","),
-		}).SetupWithManager(mgr, additionalClusters, setupLog); err != nil {
-			setupLog.Error(err, "unable to create controller", "controller", "SecretSync")
-			os.Exit(1)
+			if err = (&replicationctrl.SecretSyncController{
+				ReconcilerConfig: reconcilerConfig,
+				ClientCache:      clientCache,
+				WatchNamespaces:  strings.Split(watchNamespace, ","),
+			}).SetupWithManager(mgr, additionalClusters, setupLog); err != nil {
+				setupLog.Error(err, "unable to create controller", "controller", "SecretSync")
+				os.Exit(1)
+			}
 		}
 
 		if err = (&controlcontrollers.K8ssandraTaskReconciler{
@@ -363,4 +369,8 @@ func isControlPlane() bool {
 	}
 
 	return val == "true"
+}
+
+func isSecretReplicationEnabled() bool {
+	return os.Getenv("K8SSANDRA_SECRET_REPLICATION_ENABLED") == "true"
 }

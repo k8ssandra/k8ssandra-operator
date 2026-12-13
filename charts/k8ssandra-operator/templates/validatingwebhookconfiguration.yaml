@@ -101,6 +101,37 @@ webhooks:
         resources:
           - k8ssandraclusters
     sideEffects: None
+  - admissionReviewVersions:
+      - v1
+    clientConfig:
+      service:
+        name: {{ include "k8ssandra-common.fullname" . }}-webhook-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-replication-k8ssandra-io-v1alpha1-replicatedsecret
+    failurePolicy: Fail
+    name: vreplicatedsecret.kb.io
+    {{- if .Values.global.watchNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+      - key: kubernetes.io/metadata.name
+        operator: In
+        values:
+        {{- range .Values.global.watchNamespaces }}
+        - {{ . | quote }}
+        {{- end }}
+    {{- end }}
+    rules:
+      - apiGroups:
+          - replication.k8ssandra.io
+        apiVersions:
+          - v1alpha1
+        operations:
+          - CREATE
+          - UPDATE
+          - DELETE
+        resources:
+          - replicatedsecrets
+    sideEffects: None
 {{- end }}
 {{- else }}
 {{- if .Values.global.clusterScopedResources }}
