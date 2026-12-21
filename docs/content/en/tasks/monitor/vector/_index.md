@@ -247,3 +247,57 @@ data:
     target = "stdout"
     encoding.codec = "text"
 ```
+
+## Environment variables
+
+Environment variables for the Vector agent go in `.vector.env`, with the same syntax as a container's `env`. They are set on the Vector container of the Cassandra pods (`server-system-logger`) and of the Reaper pod (`reaper-vector-agent`), and are merged with the variables already on that container: a variable with the same name is replaced. Like the other telemetry settings, `env` can be set at the cluster level and overridden by name at the datacenter level.
+
+In the Cassandra pods, `POD_NAME`, `NODE_NAME`, `CLUSTER_NAME`, `DATACENTER_NAME`, `RACK_NAME` and `NAMESPACE` are set by cass-operator and used by the generated Vector configuration, so these names are ignored in `.vector.env`.
+
+```yaml
+spec:
+  cassandra:
+    telemetry:
+      vector:
+        enabled: true
+        env:
+          - name: VECTOR_LOG
+            value: debug
+  reaper:
+    telemetry:
+      vector:
+        enabled: true
+        env:
+          - name: VECTOR_LOG
+            value: debug
+```
+
+### Restricting Vector to TLS 1.3
+
+Vector has no option of its own to set the minimum TLS version. It uses OpenSSL, so an OpenSSL configuration file with `MinProtocol = TLSv1.3`, pointed to by the `OPENSSL_CONF` environment variable, makes Vector refuse TLS 1.2. This needs Vector 0.64.0 or newer, which is the first version that accepts TLS 1.3 on its TLS sources.
+
+The `system-logger` image ships such a file (see [k8ssandra/cass-operator#1071](https://github.com/k8ssandra/cass-operator/issues/1071)), so only `OPENSSL_CONF` has to be set:
+
+<!-- TODO: replace /path/to/openssl-tls13.cnf with the path of the file in the system-logger image once k8ssandra/cass-operator#1071 settles it. -->
+
+```yaml
+spec:
+  cassandra:
+    telemetry:
+      vector:
+        enabled: true
+        env:
+          - name: OPENSSL_CONF
+            value: /path/to/openssl-tls13.cnf
+  reaper:
+    telemetry:
+      vector:
+        enabled: true
+        env:
+          - name: OPENSSL_CONF
+            value: /path/to/openssl-tls13.cnf
+```
+
+The setting applies to every TLS connection the Vector process makes, both on its sources and on its sinks, including the scrape of Medusa's metrics endpoint when `metricsTLS` is enabled. Every endpoint Vector connects to over TLS must therefore accept TLS 1.3.
+
+If the Vector image in use does not ship the file, it can be mounted into the `server-system-logger` container of the Cassandra pods and `OPENSSL_CONF` pointed at it. The Reaper pod has no setting to mount extra volumes into its Vector container, so there the file has to be in the image set with `.vector.image`.
