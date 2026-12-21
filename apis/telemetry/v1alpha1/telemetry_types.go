@@ -47,6 +47,15 @@ type VectorSpec struct {
 	Config string `json:"config,omitempty"`
 
 	Components *VectorComponentsSpec `json:"components,omitempty"`
+
+	// Env is a list of environment variables to set in the Vector agent container: server-system-logger
+	// in the Cassandra pods and reaper-vector-agent in the Reaper pod. They are merged with the variables
+	// already set on the container, and replace any variable with the same name. In the Cassandra pods,
+	// POD_NAME, NODE_NAME, CLUSTER_NAME, DATACENTER_NAME, RACK_NAME and NAMESPACE are ignored, since the
+	// generated Vector configuration relies on the values cass-operator sets for them.
+	// For example, OPENSSL_CONF can point Vector to an OpenSSL configuration that only allows TLS 1.3.
+	// +optional
+	Env []corev1.EnvVar `json:"env,omitempty"`
 }
 
 type VectorComponentsSpec struct {

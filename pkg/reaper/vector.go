@@ -2,6 +2,7 @@ package reaper
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/k8ssandra/k8ssandra-operator/pkg/labels"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/telemetry"
@@ -59,28 +60,7 @@ func configureVector(reaper *api.Reaper, template *corev1.PodTemplateSpec, dc *c
 			vectorImage = reaper.Spec.Telemetry.Vector.Image
 		}
 
-		// Default security context for vector container
-		defaultVectorSecurityContext := &corev1.SecurityContext{
-			RunAsNonRoot:             ptr.To(true),
-			RunAsUser:                ptr.To[int64](1000),
-			ReadOnlyRootFilesystem:   ptr.To(true),
-			AllowPrivilegeEscalation: ptr.To(false),
-			Capabilities: &corev1.Capabilities{
-				Drop: []corev1.Capability{"ALL"},
-			},
-		}
-
-		// Create the definition of the Vector agent container
-		vectorAgentContainer := corev1.Container{
-			Name:            VectorContainerName,
-			Image:           vectorImage,
-			ImagePullPolicy: corev1.PullIfNotPresent,
-			SecurityContext: defaultVectorSecurityContext,
-			VolumeMounts: []corev1.VolumeMount{
-				{Name: "reaper-vector-config", MountPath: "/etc/vector"},
-			},
-			Resources: telemetry.VectorContainerResources(reaper.Spec.Telemetry),
-		}
+		vectorConfigMount := corev1.VolumeMount{Name: "reaper-vector-config", MountPath: "/etc/vector"}
 		// Create the definition of the Vector agent config map volume
 		logger.Info("Creating Reaper Vector Agent Volume")
 		vectorAgentVolume := corev1.Volume{
@@ -91,10 +71,36 @@ func configureVector(reaper *api.Reaper, template *corev1.PodTemplateSpec, dc *c
 				},
 			},
 		}
-		// Add the container and volume to the deployment
+		// Update the container in place, so fields already set on it are kept
 		cassandra.UpdateContainer(template, VectorContainerName, func(c *corev1.Container) {
-			*c = vectorAgentContainer
+			c.Image = vectorImage
+			if c.ImagePullPolicy == "" {
+				c.ImagePullPolicy = corev1.PullIfNotPresent
+			}
+			if c.SecurityContext == nil {
+				c.SecurityContext = defaultVectorSecurityContext()
+			}
+			if idx := slices.IndexFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == vectorConfigMount.Name }); idx >= 0 {
+				c.VolumeMounts[idx] = vectorConfigMount
+			} else {
+				c.VolumeMounts = append(c.VolumeMounts, vectorConfigMount)
+			}
+			c.Resources = telemetry.VectorContainerResources(reaper.Spec.Telemetry)
+			c.Env, _ = telemetry.MergeVectorEnv(c.Env, reaper.Spec.Telemetry.Vector.Env, nil)
 		})
 		cassandra.AddVolumesToPodTemplateSpec(template, vectorAgentVolume)
+	}
+}
+
+// defaultVectorSecurityContext is the security context of the Vector agent container in the Reaper pod.
+func defaultVectorSecurityContext() *corev1.SecurityContext {
+	return &corev1.SecurityContext{
+		RunAsNonRoot:             ptr.To(true),
+		RunAsUser:                ptr.To[int64](1000),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities: &corev1.Capabilities{
+			Drop: []corev1.Capability{"ALL"},
+		},
 	}
 }
