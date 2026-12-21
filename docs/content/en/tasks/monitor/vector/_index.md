@@ -276,9 +276,7 @@ spec:
 
 Vector has no option of its own to set the minimum TLS version. It uses OpenSSL, so an OpenSSL configuration file with `MinProtocol = TLSv1.3`, pointed to by the `OPENSSL_CONF` environment variable, makes Vector refuse TLS 1.2. This needs Vector 0.64.0 or newer, which is the first version that accepts TLS 1.3 on its TLS sources.
 
-The `system-logger` image ships such a file (see [k8ssandra/cass-operator#1071](https://github.com/k8ssandra/cass-operator/issues/1071)), so only `OPENSSL_CONF` has to be set:
-
-<!-- TODO: replace /path/to/openssl-tls13.cnf with the path of the file in the system-logger image once k8ssandra/cass-operator#1071 settles it. -->
+The `system-logger` image ships such a file at `/etc/system-logger/openssl-tls13.cnf`, together with Vector 0.64.0, starting with the image built from [k8ssandra/cass-operator#1072](https://github.com/k8ssandra/cass-operator/pull/1072). With that image or a later one, only `OPENSSL_CONF` has to be set:
 
 ```yaml
 spec:
@@ -288,16 +286,18 @@ spec:
         enabled: true
         env:
           - name: OPENSSL_CONF
-            value: /path/to/openssl-tls13.cnf
+            value: /etc/system-logger/openssl-tls13.cnf
   reaper:
     telemetry:
       vector:
         enabled: true
         env:
           - name: OPENSSL_CONF
-            value: /path/to/openssl-tls13.cnf
+            value: /etc/system-logger/openssl-tls13.cnf
 ```
 
 The setting applies to every TLS connection the Vector process makes, both on its sources and on its sinks, including the scrape of Medusa's metrics endpoint when `metricsTLS` is enabled. Every endpoint Vector connects to over TLS must therefore accept TLS 1.3.
+
+Check the path: if `OPENSSL_CONF` points to a file that does not exist, Vector starts without an error and still accepts TLS 1.2.
 
 If the Vector image in use does not ship the file, it can be mounted into the `server-system-logger` container of the Cassandra pods and `OPENSSL_CONF` pointed at it. The Reaper pod has no setting to mount extra volumes into its Vector container, so there the file has to be in the image set with `.vector.image`.
