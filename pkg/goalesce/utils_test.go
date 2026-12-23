@@ -6,6 +6,7 @@ import (
 	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 )
 
@@ -58,6 +59,30 @@ func TestMergeCRs(t *testing.T) {
 			cluster: corev1.EnvVarSource{ConfigMapKeyRef: &corev1.ConfigMapKeySelector{}},
 			dc:      corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{}},
 			want:    corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{}},
+		},
+		{
+			name:    "int or string, string vs int",
+			cluster: intstr.FromString("50%"),
+			dc:      intstr.FromInt32(2),
+			want:    intstr.FromInt32(2),
+		},
+		{
+			name:    "int or string, int vs string",
+			cluster: intstr.FromInt32(2),
+			dc:      intstr.FromString("50%"),
+			want:    intstr.FromString("50%"),
+		},
+		{
+			name:    "int or string pointer, non-nil vs nil",
+			cluster: ptr.To(intstr.FromString("50%")),
+			dc:      (*intstr.IntOrString)(nil),
+			want:    ptr.To(intstr.FromString("50%")),
+		},
+		{
+			name:    "int or string pointer, string vs zero",
+			cluster: ptr.To(intstr.FromString("50%")),
+			dc:      ptr.To(intstr.FromInt32(0)),
+			want:    ptr.To(intstr.FromInt32(0)),
 		},
 		{
 			name:    "container",

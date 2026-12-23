@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -118,6 +119,7 @@ type DatacenterConfig struct {
 	Telemetry                 *telemetryapi.TelemetrySpec
 	DatacenterName            string
 	ReadOnlyRootFilesystem    *bool
+	MaxUnavailable            *intstr.IntOrString
 	// InitialTokensByPodName is a list of initial tokens for the RF first pods in the cluster. It
 	// is only populated when num_tokens < 16 in the whole cluster. Used for generating default
 	// per-node configurations; not transferred directly to the CassandraDatacenter CRD but its
@@ -185,6 +187,7 @@ func NewDatacenter(klusterKey types.NamespacedName, template *DatacenterConfig) 
 			DseWorkloads:           template.DseWorkloads,
 			ServiceAccountName:     template.ServiceAccount,
 			ReadOnlyRootFilesystem: template.ReadOnlyRootFilesystem,
+			MaxUnavailable:         template.MaxUnavailable,
 		},
 	}
 
@@ -382,6 +385,7 @@ func Coalesce(clusterName string, clusterTemplate *api.CassandraClusterTemplate,
 	dcConfig.PerNodeInitContainerImage = mergedOptions.PerNodeConfigInitContainerImage
 	dcConfig.ServiceAccount = mergedOptions.ServiceAccount
 	dcConfig.ReadOnlyRootFilesystem = mergedOptions.ReadOnlyRootFilesystem
+	dcConfig.MaxUnavailable = mergedOptions.MaxUnavailable
 
 	dcConfig.Meta.Tags = goalesceutils.MergeCRs(clusterTemplate.Meta.Tags, dcTemplate.Meta.Tags)
 	dcConfig.Meta.CommonLabels = goalesceutils.MergeCRs(clusterTemplate.Meta.CommonLabels, dcTemplate.Meta.CommonLabels)

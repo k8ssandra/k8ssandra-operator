@@ -7,6 +7,7 @@ import (
 	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // MergeCRs returns a new object built by merging the given objects, with the required options to
@@ -26,6 +27,11 @@ func MergeCRs[T any](cluster, dc T) T {
 		// together.
 		goalesce.WithAtomicMerge(reflect.TypeOf(corev1.VolumeSource{})),
 		goalesce.WithAtomicMerge(reflect.TypeOf(corev1.EnvVarSource{})),
+		// intstr.IntOrString holds either an int or a string. Merging it field by field would keep
+		// the cluster string when the dc value is an int, since the int Type is the zero value. The
+		// pointer type is also atomic so that an explicit 0 in the dc is not considered unset.
+		goalesce.WithAtomicMerge(reflect.TypeOf(intstr.IntOrString{})),
+		goalesce.WithAtomicMerge(reflect.TypeOf(&intstr.IntOrString{})),
 		// The following slices are merged with merge-by-id semantics by Kubernetes.
 		goalesce.WithSliceMergeByID(reflect.TypeOf([]corev1.Container{}), "Name"),
 		goalesce.WithSliceMergeByID(reflect.TypeOf([]corev1.ContainerPort{}), "ContainerPort"),
