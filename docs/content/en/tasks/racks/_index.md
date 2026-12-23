@@ -86,6 +86,44 @@ spec:
 
 The `nodeAffinityLabels` field is a map of key/value pairs that will be used to create the node affinity. As such, it can take multiple entries if the affinity is required to match multiple labels.
 
+## Rolling out changes to several nodes of a rack in parallel
+
+By default, a change that modifies the Cassandra pods (resources, JVM options, `cassandra.yaml` settings, version upgrades...) is rolled out one pod at a time. Set `maxUnavailable` to update several pods of the same rack simultaneously:
+
+```yaml
+apiVersion: k8ssandra.io/v1alpha1
+kind: K8ssandraCluster
+metadata:
+  name: my-k8ssandra
+spec:
+  cassandra:
+    serverVersion: "4.0.17"
+    maxUnavailable: 1            # default for all the datacenters
+    datacenters:
+      - metadata:
+          name: dc1
+        size: 9
+        maxUnavailable: "100%"   # overrides the default: update a whole rack at a time
+        racks:
+          - name: r1
+          - name: r2
+          - name: r3
+    storageConfig:
+      cassandraDataVolumeClaimSpec:
+        storageClassName: standard
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 5Gi
+```
+
+The value is either a number of pods or a percentage of the pods of a single rack. Racks are always updated one after the other, regardless of this setting.
+
+This requires Kubernetes 1.35 or higher with the `MaxUnavailableStatefulSet` [feature gate](https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates/) enabled. The gate is enabled by default in 1.35.0 to 1.35.3 and from 1.37 onwards, but disabled by default in 1.35.4 and later 1.35 patch releases, and in 1.36. When the gate is disabled, Kubernetes ignores the setting and pods are still updated one at a time. Leave `maxUnavailable` unset in that case: it would not speed up rollouts, but it would still lower `minAvailable` in the `PodDisruptionBudget` of the datacenter.
+
+Before raising `maxUnavailable`, make sure that your keyspaces can tolerate the loss of that many nodes in a rack. With `NetworkTopologyStrategy`, a replication factor of 3 and at least 3 racks, each rack holds at most one replica of any given token range, so `LOCAL_QUORUM` requests still succeed while a whole rack is being updated. In a datacenter with a single rack, or with fewer racks than the replication factor, updating several nodes at once can make data unavailable.
+
 ## Scaling a multi-rack datacenter
 
 See the [Scaling a multi-rack datacenter]({{< relref "/tasks/scale/#scaling-a-multi-rack-datacenter" >}}) topic for information about this operation.

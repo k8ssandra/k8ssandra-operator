@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 )
 
@@ -1434,6 +1435,49 @@ func TestNewDatacenter_PodPriorityClassName(t *testing.T) {
 }
 
 // TestValidateCoalesced_Fail_NoStorageConfig tests that NewDatacenter fails when no storage config is provided.
+// TestMaxUnavailable verifies that maxUnavailable is passed through unchanged from the K8ssandraCluster templates to the
+// CassandraDatacenter, with the dc-level value taking precedence over the cluster-level one.
+func TestMaxUnavailable(t *testing.T) {
+	tests := []struct {
+		name    string
+		cluster *intstr.IntOrString
+		dc      *intstr.IntOrString
+		want    *intstr.IntOrString
+	}{
+		{name: "unset"},
+		{name: "cluster only", cluster: ptr.To(intstr.FromInt32(2)), want: ptr.To(intstr.FromInt32(2))},
+		{name: "dc only", dc: ptr.To(intstr.FromString("50%")), want: ptr.To(intstr.FromString("50%"))},
+		{name: "dc integer overrides integer", cluster: ptr.To(intstr.FromInt32(1)), dc: ptr.To(intstr.FromInt32(3)), want: ptr.To(intstr.FromInt32(3))},
+		{name: "dc percentage overrides integer", cluster: ptr.To(intstr.FromInt32(1)), dc: ptr.To(intstr.FromString("100%")), want: ptr.To(intstr.FromString("100%"))},
+		{name: "dc integer overrides percentage", cluster: ptr.To(intstr.FromString("100%")), dc: ptr.To(intstr.FromInt32(1)), want: ptr.To(intstr.FromInt32(1))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			template := GetDatacenterConfig()
+			clusterTemplate := &api.CassandraClusterTemplate{
+				ServerType: template.ServerType,
+				DatacenterOptions: api.DatacenterOptions{
+					ServerVersion:  template.ServerVersion.String(),
+					StorageConfig:  template.StorageConfig,
+					MaxUnavailable: tt.cluster,
+				},
+			}
+			dcTemplate := &api.CassandraDatacenterTemplate{
+				Meta:              api.EmbeddedObjectMeta{Name: "dc1"},
+				Size:              3,
+				DatacenterOptions: api.DatacenterOptions{MaxUnavailable: tt.dc},
+			}
+
+			dc, err := NewDatacenter(
+				types.NamespacedName{Name: "testdc", Namespace: "test-namespace"},
+				Coalesce("test", clusterTemplate, dcTemplate),
+			)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, dc.Spec.MaxUnavailable)
+		})
+	}
+}
+
 func TestValidateDatacenterConfig_Fail_NoStorageConfig(t *testing.T) {
 	template := GetDatacenterConfig()
 	template.StorageConfig = nil
