@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 
@@ -370,6 +371,8 @@ func (cfg PrometheusResourcer) NewCassServiceMonitor(legacyEndpoints bool) (*pro
 	if !ok {
 		return nil, TelemetryConfigIncomplete{"PrometheusResourcer.CommonLabels[k8ssandraapi.K8ssandraClusterNameLabel]"}
 	}
+	// cass-operator labels the Service with the Cassandra cluster name, not the K8ssandraCluster name.
+	cassClusterName := cmp.Or(cfg.CassClusterName, clusterName)
 	var cassServiceMonitorTemplate *promapi.ServiceMonitor
 	if legacyEndpoints {
 		cassServiceMonitorTemplate = cassServiceMonitorTemplateLegacy.DeepCopy()
@@ -391,7 +394,7 @@ func (cfg PrometheusResourcer) NewCassServiceMonitor(legacyEndpoints bool) (*pro
 					"cassandra.datastax.com/prom-metrics": "true",
 				},
 				MatchExpressions: []metav1.LabelSelectorRequirement{
-					{Key: cassdcapi.ClusterLabel, Operator: "In", Values: []string{cassdcapi.CleanLabelValue(clusterName)}},
+					{Key: cassdcapi.ClusterLabel, Operator: "In", Values: []string{cassdcapi.CleanLabelValue(cassClusterName)}},
 					{Key: cassdcapi.DatacenterLabel, Operator: "In", Values: []string{cfg.MonitoringTargetName}},
 				},
 			},
