@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 )
 
@@ -272,4 +273,23 @@ func TestTelemetrySpec_MergeEnabled(t *testing.T) {
 			assert.Equal(t, tt.want, tt.in.MergeWith(tt.parent).IsPrometheusEnabled())
 		})
 	}
+}
+
+func TestTelemetrySpec_MergeVectorEnv(t *testing.T) {
+	cluster := &TelemetrySpec{Vector: &VectorSpec{Env: []corev1.EnvVar{
+		{Name: "OPENSSL_CONF", Value: "/cluster.cnf"},
+		{Name: "CLUSTER_ONLY", Value: "c"},
+	}}}
+	dc := &TelemetrySpec{Vector: &VectorSpec{Env: []corev1.EnvVar{
+		{Name: "OPENSSL_CONF", Value: "/dc.cnf"},
+		{Name: "DC_ONLY", Value: "d"},
+	}}}
+
+	merged := dc.MergeWith(cluster)
+
+	assert.ElementsMatch(t, []corev1.EnvVar{
+		{Name: "OPENSSL_CONF", Value: "/dc.cnf"},
+		{Name: "CLUSTER_ONLY", Value: "c"},
+		{Name: "DC_ONLY", Value: "d"},
+	}, merged.Vector.Env)
 }

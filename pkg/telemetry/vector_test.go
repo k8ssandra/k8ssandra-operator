@@ -552,3 +552,89 @@ func TestTLSEndpoint(t *testing.T) {
 	require.Contains(vectorToml, "tls.crt_file = \"/opt/management-api/certs/tls.crt\"")
 	require.Contains(vectorToml, "tls.key_file = \"/opt/management-api/certs/tls.key\"")
 }
+
+func TestMergeVectorEnv(t *testing.T) {
+	tests := []struct {
+		name        string
+		current     []corev1.EnvVar
+		vectorEnv   []corev1.EnvVar
+		reserved    []string
+		wantMerged  []corev1.EnvVar
+		wantIgnored []string
+	}{
+		{
+			name: "nothing to merge",
+		},
+		{
+			name:       "only current",
+			current:    []corev1.EnvVar{{Name: "A", Value: "1"}},
+			wantMerged: []corev1.EnvVar{{Name: "A", Value: "1"}},
+		},
+		{
+			name:       "only vector env",
+			vectorEnv:  []corev1.EnvVar{{Name: "A", Value: "1"}},
+			wantMerged: []corev1.EnvVar{{Name: "A", Value: "1"}},
+		},
+		{
+			name:      "vector env replaces by name and appends new",
+			current:   []corev1.EnvVar{{Name: "A", Value: "1"}, {Name: "B", Value: "2"}},
+			vectorEnv: []corev1.EnvVar{{Name: "B", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}, {Name: "C", Value: "3"}},
+			wantMerged: []corev1.EnvVar{
+				{Name: "A", Value: "1"},
+				{Name: "B", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+				{Name: "C", Value: "3"},
+			},
+		},
+		{
+			name:        "reserved names are ignored",
+			current:     []corev1.EnvVar{{Name: "POD_NAME", Value: "from-template"}},
+			vectorEnv:   []corev1.EnvVar{{Name: "POD_NAME", Value: "from-vector"}, {Name: "OPENSSL_CONF", Value: "/tls13.cnf"}},
+			reserved:    CassandraVectorReservedEnvVars,
+			wantMerged:  []corev1.EnvVar{{Name: "POD_NAME", Value: "from-template"}, {Name: "OPENSSL_CONF", Value: "/tls13.cnf"}},
+			wantIgnored: []string{"POD_NAME"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			current := append([]corev1.EnvVar{}, tt.current...)
+			merged, ignored := MergeVectorEnv(tt.current, tt.vectorEnv, tt.reserved)
+			assert.Equal(t, tt.wantMerged, merged)
+			assert.Equal(t, tt.wantIgnored, ignored)
+			assert.Equal(t, current, append([]corev1.EnvVar{}, tt.current...), "current must not be modified")
+		})
+	}
+}
+
+func TestInjectCassandraVectorAgentConfigEnv(t *testing.T) {
+	telemetrySpec := &telemetry.TelemetrySpec{Vector: &telemetry.VectorSpec{
+		Enabled: ptr.To(true),
+		Env: []corev1.EnvVar{
+			{Name: "OPENSSL_CONF", Value: "/etc/ssl/tls13.cnf"},
+			{Name: "VECTOR_LOG", Value: "debug"},
+			{Name: "CLUSTER_NAME", Value: "ignored"},
+		},
+	}}
+	dcConfig := &cassandra.DatacenterConfig{
+		Meta:    k8ssandra.EmbeddedObjectMeta{Name: "dc1"},
+		Cluster: "test1",
+		PodTemplateSpec: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{
+			{
+				Name: "server-system-logger",
+				Args: []string{"--verbose"},
+				Env:  []corev1.EnvVar{{Name: "FROM_CONTAINERS", Value: "kept"}, {Name: "VECTOR_LOG", Value: "info"}},
+			},
+		}}},
+	}
+
+	require.NoError(t, InjectCassandraVectorAgentConfig(telemetrySpec, dcConfig, "test", nil, testr.New(t)))
+
+	require.Len(t, dcConfig.PodTemplateSpec.Spec.Containers, 1)
+	loggerContainer := dcConfig.PodTemplateSpec.Spec.Containers[0]
+	assert.Equal(t, "server-system-logger", loggerContainer.Name)
+	assert.Equal(t, []string{"--verbose"}, loggerContainer.Args)
+	assert.Equal(t, []corev1.EnvVar{
+		{Name: "FROM_CONTAINERS", Value: "kept"},
+		{Name: "VECTOR_LOG", Value: "debug"},
+		{Name: "OPENSSL_CONF", Value: "/etc/ssl/tls13.cnf"},
+	}, loggerContainer.Env)
+}

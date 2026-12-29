@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -69,12 +70,44 @@ func InjectCassandraVectorAgentConfig(telemetrySpec *telemetry.TelemetrySpec, dc
 			loggerContainer.Image = telemetrySpec.Vector.Image
 		}
 
+		var ignored []string
+		loggerContainer.Env, ignored = MergeVectorEnv(loggerContainer.Env, telemetrySpec.Vector.Env, CassandraVectorReservedEnvVars)
+		if len(ignored) > 0 {
+			logger.Info("Ignoring Vector env variables that cass-operator sets on the server-system-logger container", "names", ignored)
+		}
+
 		cassandra.UpdateLoggerContainer(&dcConfig.PodTemplateSpec, func(container *corev1.Container) {
 			*container = loggerContainer
 		})
 	}
 
 	return nil
+}
+
+// CassandraVectorReservedEnvVars are the variables cass-operator sets on the server-system-logger container.
+// The generated Vector configuration reads them, so the Vector env from the telemetry spec can't replace them.
+var CassandraVectorReservedEnvVars = []string{"POD_NAME", "NODE_NAME", "CLUSTER_NAME", "DATACENTER_NAME", "RACK_NAME", "NAMESPACE"}
+
+// MergeVectorEnv merges the Vector env from the telemetry spec into the env already set on a container.
+// A variable from the spec replaces the one with the same name in current, or is appended if there is none.
+// Variables whose name is in reserved are left out; their names are returned as ignored.
+func MergeVectorEnv(current, vectorEnv []corev1.EnvVar, reserved []string) (merged []corev1.EnvVar, ignored []string) {
+	merged = append([]corev1.EnvVar{}, current...)
+	for _, envVar := range vectorEnv {
+		if slices.Contains(reserved, envVar.Name) {
+			ignored = append(ignored, envVar.Name)
+			continue
+		}
+		if idx := utils.GetEnvVarIndex(envVar.Name, merged); idx >= 0 {
+			merged[idx] = envVar
+		} else {
+			merged = append(merged, envVar)
+		}
+	}
+	if len(merged) == 0 {
+		return nil, ignored
+	}
+	return merged, ignored
 }
 
 type PrometheusScrapeConfig struct {
