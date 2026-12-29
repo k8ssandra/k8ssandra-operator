@@ -33,6 +33,7 @@ func Test_PrometheusResourcer_UpdateResources_Create_CassDC(t *testing.T) {
 		Logger:               logger,
 		ServiceMonitorName:   "test-servicemonitor",
 		CommonLabels:         map[string]string{k8ssandraapi.K8ssandraClusterNameLabel: "test-k8ssandracluster"},
+		CassClusterName:      "test-cluster",
 	}
 	ownerCassDC := test.NewCassandraDatacenter("test-cassdc", "test-namespace")
 	serviceMonitor, err := cfg.NewCassServiceMonitor(true)
@@ -68,6 +69,7 @@ func Test_PrometheusResourcer_Cleanup_CassDC(t *testing.T) {
 		Logger:               testLogger,
 		ServiceMonitorName:   "test-servicemonitor",
 		CommonLabels:         map[string]string{k8ssandraapi.K8ssandraClusterNameLabel: "test-klustername"},
+		CassClusterName:      "test-cluster",
 	}
 	testSM, err := cfg.NewCassServiceMonitor(true)
 	if err != nil {

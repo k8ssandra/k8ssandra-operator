@@ -366,9 +366,8 @@ func (cfg PrometheusResourcer) NewCassServiceMonitor(legacyEndpoints bool) (*pro
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	clusterName, ok := cfg.CommonLabels[k8ssandraapi.K8ssandraClusterNameLabel]
-	if !ok {
-		return nil, TelemetryConfigIncomplete{"PrometheusResourcer.CommonLabels[k8ssandraapi.K8ssandraClusterNameLabel]"}
+	if cfg.CassClusterName == "" {
+		return nil, TelemetryConfigIncomplete{"CassClusterName"}
 	}
 	var cassServiceMonitorTemplate *promapi.ServiceMonitor
 	if legacyEndpoints {
@@ -391,7 +390,7 @@ func (cfg PrometheusResourcer) NewCassServiceMonitor(legacyEndpoints bool) (*pro
 					"cassandra.datastax.com/prom-metrics": "true",
 				},
 				MatchExpressions: []metav1.LabelSelectorRequirement{
-					{Key: cassdcapi.ClusterLabel, Operator: "In", Values: []string{cassdcapi.CleanLabelValue(clusterName)}},
+					{Key: cassdcapi.ClusterLabel, Operator: "In", Values: []string{cassdcapi.CleanLabelValue(cfg.CassClusterName)}},
 					{Key: cassdcapi.DatacenterLabel, Operator: "In", Values: []string{cfg.MonitoringTargetName}},
 				},
 			},

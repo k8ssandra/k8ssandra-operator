@@ -26,6 +26,7 @@ func Test_NewCassServiceMonitor(t *testing.T) {
 				MonitoringTargetName: "test-dc-name",
 				Logger:               logger,
 				ServiceMonitorName:   "test-servicemonitor",
+				CassClusterName:      "test-cluster-name",
 				CommonLabels:         map[string]string{k8ssandraapi.K8ssandraClusterNameLabel: "test-cluster-name"},
 			},
 			legacyEndpoints: true,
@@ -39,6 +40,7 @@ func Test_NewCassServiceMonitor(t *testing.T) {
 				MonitoringTargetName: "test-dc-name",
 				Logger:               logger,
 				ServiceMonitorName:   "test-servicemonitor",
+				CassClusterName:      "test-cluster-name",
 				CommonLabels:         map[string]string{k8ssandraapi.K8ssandraClusterNameLabel: "test-cluster-name"},
 			},
 			legacyEndpoints: false,
@@ -57,7 +59,7 @@ func Test_NewCassServiceMonitor(t *testing.T) {
 			},
 		},
 		{
-			name: "labels error",
+			name: "cluster name error",
 			cfg: PrometheusResourcer{
 				MonitoringTargetNS:   "test-namespace",
 				MonitoringTargetName: "test-dc-name",
@@ -65,7 +67,7 @@ func Test_NewCassServiceMonitor(t *testing.T) {
 				ServiceMonitorName:   "test-servicemonitor",
 			},
 			wantErr: func(t require.TestingT, err error, msgAndArgs ...interface{}) {
-				require.EqualError(t, err, "TelemetryConfig did not contain required fields to process into a TelemetryConfig, missing field PrometheusResourcer.CommonLabels[k8ssandraapi.K8ssandraClusterNameLabel]", msgAndArgs...)
+				require.EqualError(t, err, "TelemetryConfig did not contain required fields to process into a TelemetryConfig, missing field CassClusterName", msgAndArgs...)
 			},
 		},
 	}
