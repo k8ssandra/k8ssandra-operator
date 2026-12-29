@@ -8,16 +8,19 @@ import (
 	"testing"
 
 	testlogr "github.com/go-logr/logr/testing"
+	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
 	k8ssandraapi "github.com/k8ssandra/k8ssandra-operator/apis/k8ssandra/v1alpha1"
 	telemetryapi "github.com/k8ssandra/k8ssandra-operator/apis/telemetry/v1alpha1"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/config"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/telemetry"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/test"
 	promapi "github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // new_DummyK8ssandraClusterReconciler gives us back a `K8ssandraClusterReconciler` with just the fields that we need to test `reconcileCassandraDCTelemetry()`.
@@ -72,6 +75,36 @@ func Test_reconcileCassandraDCTelemetry_TracksNamespaces(t *testing.T) {
 	assert.NotEmpty(t, currentSM.Spec.Endpoints)
 	assert.NotEqual(t, kc.Namespace, currentSM.Namespace)
 	assert.Contains(t, currentSM.Labels, "test-label")
+}
+
+// cass-operator labels the Services with the Cassandra cluster name, which differs
+// from the K8ssandraCluster name when spec.cassandra.clusterName is set. With the
+// wrong name the ServiceMonitor finds no Service.
+func Test_reconcileCassandraDCTelemetry_SelectsCassandraClusterName(t *testing.T) {
+	r := newDummyK8ssandraClusterReconciler()
+	ctx := context.Background()
+	fakeClient := test.NewFakeClientWRestMapper()
+	cassDC := test.NewCassandraDatacenter("test-dc-name", "test-namespace")
+	kc := test.NewK8ssandraCluster("test-cluster-name", "test-kc-namespace")
+	kc.Spec.Cassandra.ClusterName = "Custom Cluster"
+	dcTemplate := k8ssandraapi.CassandraDatacenterTemplate{
+		DatacenterOptions: k8ssandraapi.DatacenterOptions{
+			Telemetry: &telemetryapi.TelemetrySpec{
+				Prometheus: &telemetryapi.PrometheusTelemetrySpec{Enabled: ptr.To(true)},
+			},
+		},
+	}
+	result := r.reconcileCassandraDCTelemetry(ctx, &kc, dcTemplate, &cassDC, testlogr.NewTestLogger(t), fakeClient)
+	require.False(t, result.Completed(), "reconciliation failed")
+
+	serviceMonitors := &promapi.ServiceMonitorList{}
+	require.NoError(t, fakeClient.List(ctx, serviceMonitors))
+	require.Len(t, serviceMonitors.Items, 1)
+	assert.Contains(t, serviceMonitors.Items[0].Spec.Selector.MatchExpressions, metav1.LabelSelectorRequirement{
+		Key:      cassdcapi.ClusterLabel,
+		Operator: metav1.LabelSelectorOpIn,
+		Values:   []string{cassdcapi.CleanLabelValue("Custom Cluster")},
+	})
 }
 
 func Test_mergeTelemetrySpecs(t *testing.T) {
