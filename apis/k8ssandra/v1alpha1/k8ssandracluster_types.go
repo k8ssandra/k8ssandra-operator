@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
@@ -442,6 +443,16 @@ type DatacenterOptions struct {
 	// Rebuild configures datacenter rebuild operations when adding a new DC to an existing cluster.
 	// +optional
 	Rebuild *Rebuild `json:"rebuild,omitempty"`
+
+	// MaxUnavailable sets the maximum number of pods of a rack that can be updated simultaneously when a change is rolled
+	// out to the datacenter. It can be an integer or a percentage; percentages are calculated against the size of a single
+	// rack, not of the entire datacenter. Pods from different racks are never updated at the same time, so values higher
+	// than the rack size have no additional effect. If not set, pods are updated one at a time.
+	// Requires Kubernetes 1.35 or higher with the MaxUnavailableStatefulSet feature gate enabled. The gate is disabled by
+	// default in 1.35.4 and later 1.35 patch releases, and in 1.36. When it is disabled, pods are updated one at a time.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 }
 
 // NetworkingConfig is a copy of cass-operator's NetworkingConfig struct. It is copied here to

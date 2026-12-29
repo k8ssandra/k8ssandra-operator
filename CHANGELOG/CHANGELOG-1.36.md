@@ -14,3 +14,4 @@ Changelog for the K8ssandra Operator, new PRs should update the `unreleased` sec
 When cutting a new release, update the `unreleased` heading to the tag being generated and date, like `## vX.Y.Z - YYYY-MM-DD` and create a new placeholder section for  `unreleased` entries.
 
 ## unreleased
+* [ENHANCEMENT] [#1915](https://github.com/k8ssandra/k8ssandra-operator/issues/1915) Expose `maxUnavailable` from CassandraDatacenter in K8ssandraCluster, at cluster and datacenter level, to roll out changes to several pods of a rack in parallel. Requires Kubernetes 1.35 or higher with the `MaxUnavailableStatefulSet` feature gate enabled.

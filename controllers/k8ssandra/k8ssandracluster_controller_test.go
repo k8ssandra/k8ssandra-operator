@@ -40,6 +40,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/cluster"
@@ -676,6 +677,7 @@ func applyClusterTemplateAndDatacenterTemplateConfigs(t *testing.T, ctx context.
 					Networking: &api.NetworkingConfig{
 						HostNetwork: ptr.To(true),
 					},
+					MaxUnavailable: ptr.To(intstr.FromString("50%")),
 					CassandraConfig: &api.CassandraConfig{
 						CassandraYaml: unstructured.Unstructured{
 							"concurrent_reads":  4,
@@ -717,6 +719,7 @@ func applyClusterTemplateAndDatacenterTemplateConfigs(t *testing.T, ctx context.
 							Networking: &api.NetworkingConfig{
 								HostNetwork: ptr.To(false),
 							},
+							MaxUnavailable: ptr.To(intstr.FromInt32(2)),
 							CassandraConfig: &api.CassandraConfig{
 								CassandraYaml: unstructured.Unstructured{
 									"concurrent_reads":  4,
@@ -761,6 +764,7 @@ func applyClusterTemplateAndDatacenterTemplateConfigs(t *testing.T, ctx context.
 	// assert.Equal(*kc.Spec.Cassandra.DatacenterOptions.StorageConfig, dc1.Spec.StorageConfig)
 	assert.Equal(kc.Spec.Cassandra.Networking.ToCassNetworkingConfig(), dc1.Spec.Networking)
 	assert.Equal(dc1Size, dc1.Spec.Size)
+	assert.Equal(ptr.To(intstr.FromString("50%")), dc1.Spec.MaxUnavailable, "dc1 should inherit the cluster-level maxUnavailable")
 
 	t.Log("update dc1 status to ready")
 	err = f.SetDatacenterStatusReady(ctx, dc1Key)
@@ -780,6 +784,7 @@ func applyClusterTemplateAndDatacenterTemplateConfigs(t *testing.T, ctx context.
 	// assert.Equal(*kc.Spec.Cassandra.Datacenters[1].DatacenterOptions.StorageConfig, dc2.Spec.StorageConfig)
 	assert.Equal(kc.Spec.Cassandra.Datacenters[1].Networking.ToCassNetworkingConfig(), dc2.Spec.Networking)
 	assert.Equal(dc2Size, dc2.Spec.Size)
+	assert.Equal(ptr.To(intstr.FromInt32(2)), dc2.Spec.MaxUnavailable, "dc2 should override the cluster-level maxUnavailable")
 	assert.Equal(*dc2.Spec.DeprecatedCDC.PulsarServiceUrl, "pulsar://test-url")
 
 	t.Log("deleting K8ssandraCluster")
