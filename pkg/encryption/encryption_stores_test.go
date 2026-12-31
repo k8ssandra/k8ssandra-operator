@@ -109,3 +109,24 @@ func TestPasswordSecretKeySelector(t *testing.T) {
 		})
 	}
 }
+
+func TestSecretNames(t *testing.T) {
+	selector := func(name string) *SecretKeySelector {
+		return &SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: name}}
+	}
+	stores := &Stores{
+		KeystoreSecretRef:           selector("shared-stores"),
+		TruststoreSecretRef:         selector("shared-stores"),
+		KeystorePasswordRef:         selector("keystore-password"),
+		TruststorePasswordSecretRef: selector("truststore-password"),
+	}
+
+	require.Equal(
+		t,
+		[]string{"shared-stores", "keystore-password", "truststore-password"},
+		stores.SecretNames(),
+	)
+	require.True(t, stores.ReferencesSecret("keystore-password"))
+	require.False(t, stores.ReferencesSecret("unrelated"))
+	require.Nil(t, (*Stores)(nil).SecretNames())
+}

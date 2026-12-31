@@ -93,6 +93,21 @@ func TestCreateDatacenterConfigsEncryption(t *testing.T) {
 	}
 }
 
+func TestEncryptionSecretReferenceKeys(t *testing.T) {
+	kc := newControllerEncryptionCluster()
+	kc.Spec.Cassandra.ClientEncryptionStores.KeystorePasswordRef = controllerEncryptionSelector("client-passwords")
+	kc.Spec.Cassandra.ServerEncryptionStores.TruststorePasswordSecretRef = controllerEncryptionSelector("server-passwords")
+
+	require.ElementsMatch(t, []string{
+		"test/client-keystore-secret",
+		"test/client-passwords",
+		"test/client-truststore-secret",
+		"test/server-keystore-secret",
+		"test/server-passwords",
+		"test/server-truststore-secret",
+	}, encryptionSecretReferenceKeys(kc))
+}
+
 func newControllerEncryptionCluster() *api.K8ssandraCluster {
 	return &api.K8ssandraCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"},

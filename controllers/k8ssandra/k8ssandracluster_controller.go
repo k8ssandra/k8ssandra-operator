@@ -18,6 +18,7 @@ package k8ssandra
 
 import (
 	"context"
+	"sort"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -51,6 +52,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
+const EncryptionSecretRefIndex = ".spec.cassandra.encryptionSecretRefs"
+
 // indexK8ssandraClusterByMedusaConfigRef registers a field index on K8ssandraCluster so that
 // the controller can efficiently query which clusters reference a given MedusaConfiguration.
 func indexK8ssandraClusterByMedusaConfigRef(ctx context.Context, mgr ctrl.Manager) error {
@@ -66,6 +69,42 @@ func indexK8ssandraClusterByMedusaConfigRef(ctx context.Context, mgr ctrl.Manage
 			return []string{kc.Spec.Medusa.MedusaConfigurationRef.Name}
 		},
 	)
+}
+
+func indexK8ssandraClusterByEncryptionSecretRef(ctx context.Context, mgr ctrl.Manager) error {
+	return mgr.GetFieldIndexer().IndexField(
+		ctx,
+		&api.K8ssandraCluster{},
+		EncryptionSecretRefIndex,
+		func(obj client.Object) []string {
+			return encryptionSecretReferenceKeys(obj.(*api.K8ssandraCluster))
+		},
+	)
+}
+
+func encryptionSecretReferenceKeys(kc *api.K8ssandraCluster) []string {
+	if kc.Spec.Cassandra == nil {
+		return nil
+	}
+
+	keys := map[string]struct{}{}
+	for _, dcTemplate := range kc.Spec.Cassandra.Datacenters {
+		dcConfig := cassandra.Coalesce(kc.CassClusterName(), kc.Spec.Cassandra.DeepCopy(), dcTemplate.DeepCopy())
+		namespace := utils.FirstNonEmptyString(dcConfig.Meta.Namespace, kc.Namespace)
+		for _, name := range dcConfig.ClientEncryptionStores.SecretNames() {
+			keys[types.NamespacedName{Namespace: namespace, Name: name}.String()] = struct{}{}
+		}
+		for _, name := range dcConfig.ServerEncryptionStores.SecretNames() {
+			keys[types.NamespacedName{Namespace: namespace, Name: name}.String()] = struct{}{}
+		}
+	}
+
+	result := make([]string, 0, len(keys))
+	for key := range keys {
+		result = append(result, key)
+	}
+	sort.Strings(result)
+	return result
 }
 
 // K8ssandraClusterReconciler reconciles a K8ssandraCluster object
@@ -235,6 +274,9 @@ func (r *K8ssandraClusterReconciler) SetupWithManager(ctx context.Context, mgr c
 	if err := indexK8ssandraClusterByMedusaConfigRef(ctx, mgr); err != nil {
 		return err
 	}
+	if err := indexK8ssandraClusterByEncryptionSecretRef(ctx, mgr); err != nil {
+		return err
+	}
 
 	cb := ctrl.NewControllerManagedBy(mgr).
 		For(&api.K8ssandraCluster{}, builder.WithPredicates(predicate.Or(predicate.GenerationChangedPredicate{}, predicate.AnnotationChangedPredicate{})))
@@ -283,6 +325,26 @@ func (r *K8ssandraClusterReconciler) SetupWithManager(ctx context.Context, mgr c
 		return requests
 	}
 
+	encryptionSecretFilter := func(ctx context.Context, obj client.Object) []reconcile.Request {
+		kcList := &api.K8ssandraClusterList{}
+		if err := r.List(ctx, kcList, client.MatchingFields{
+			EncryptionSecretRefIndex: types.NamespacedName{
+				Namespace: obj.GetNamespace(),
+				Name:      obj.GetName(),
+			}.String(),
+		}); err != nil {
+			return nil
+		}
+		requests := make([]reconcile.Request, len(kcList.Items))
+		for i, kc := range kcList.Items {
+			requests[i] = reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: kc.Namespace,
+				Name:      kc.Name,
+			}}
+		}
+		return requests
+	}
+
 	cb = cb.Watches(&cassdcapi.CassandraDatacenter{},
 		handler.EnqueueRequestsFromMapFunc(clusterLabelFilter))
 	cb = cb.Watches(&reaperapi.Reaper{},
@@ -293,6 +355,8 @@ func (r *K8ssandraClusterReconciler) SetupWithManager(ctx context.Context, mgr c
 		handler.EnqueueRequestsFromMapFunc(endpointsFilter))
 	cb = cb.Watches(&medusaapi.MedusaConfiguration{},
 		handler.EnqueueRequestsFromMapFunc(medusaConfigFilter), builder.WithPredicates(predicate.GenerationChangedPredicate{}))
+	cb = cb.Watches(&corev1.Secret{},
+		handler.EnqueueRequestsFromMapFunc(encryptionSecretFilter))
 
 	for _, c := range clusters {
 		cb = cb.WatchesRawSource(source.Kind(c.GetCache(), &cassdcapi.CassandraDatacenter{},
@@ -306,6 +370,10 @@ func (r *K8ssandraClusterReconciler) SetupWithManager(ctx context.Context, mgr c
 		cb = cb.WatchesRawSource(source.Kind(c.GetCache(), &corev1.ConfigMap{},
 			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *corev1.ConfigMap) []reconcile.Request {
 				return clusterLabelFilter(ctx, obj)
+			})))
+		cb = cb.WatchesRawSource(source.Kind(c.GetCache(), &corev1.Secret{},
+			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *corev1.Secret) []reconcile.Request {
+				return encryptionSecretFilter(ctx, obj)
 			})))
 		cb = cb.WatchesRawSource(source.Kind(c.GetCache(), &discoveryv1.EndpointSlice{},
 			handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, obj *discoveryv1.EndpointSlice) []reconcile.Request {

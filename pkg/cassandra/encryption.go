@@ -3,6 +3,7 @@ package cassandra
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -16,16 +17,18 @@ import (
 )
 
 const (
-	StoresMountPath                  = "/mnt"
-	encryptionPasswordsMountPath     = "/etc/k8ssandra/encryption-passwords"
-	encryptionPasswordsVolumeName    = "k8ssandra-encryption-passwords"
-	encryptionPasswordInitContainer  = "k8ssandra-encryption-passwords"
-	clientKeystorePasswordEnvName    = "K8SSANDRA_CLIENT_KEYSTORE_PASSWORD"
-	clientTruststorePasswordEnvName  = "K8SSANDRA_CLIENT_TRUSTSTORE_PASSWORD"
-	clientKeystorePasswordFileName   = "client-keystore-password"
-	clientTruststorePasswordFileName = "client-truststore-password"
-	serverKeystorePasswordFileName   = "server-keystore-password"
-	serverTruststorePasswordFileName = "server-truststore-password"
+	EncryptionSecretsVersionAnnotation = "k8ssandra.io/encryption-secrets-version"
+	StoresMountPath                    = "/mnt"
+	encryptionPasswordsMountPath       = "/etc/k8ssandra/encryption-passwords"
+	encryptionPasswordsVolumeName      = "k8ssandra-encryption-passwords"
+	encryptionPasswordInitContainer    = "k8ssandra-encryption-passwords"
+	clientKeystorePasswordFileName     = "client-keystore-password"
+	clientTruststorePasswordFileName   = "client-truststore-password"
+	serverKeystorePasswordFileName     = "server-keystore-password"
+	serverTruststorePasswordFileName   = "server-truststore-password"
+	jmxCredentialsVolumeName           = "k8ssandra-jmx-credentials"
+	jmxCredentialsMountPath            = "/etc/k8ssandra/jmx"
+	jmxSSLConfigFilePath               = jmxCredentialsMountPath + "/jmxremote-ssl.properties"
 )
 
 // HandleEncryptionOptions sets up encryption in the datacenter config template. The keystore and
@@ -221,10 +224,12 @@ func ValidateEncryptionStoresSecrets(ctx context.Context, datacenterKey types.Na
 		return nil
 	}
 
+	activeStores := make([]*encryption.Stores, 0, 2)
 	if ClientEncryptionEnabled(template) {
 		if err := checkMandatoryEncryptionFields(template.ClientEncryptionStores); err != nil {
 			return err
 		}
+		activeStores = append(activeStores, template.ClientEncryptionStores)
 		logger.Info("Client to node encryption is enabled, validating client encryption stores secrets")
 		if err := validateEncryptionStorePassword(ctx, datacenterKey.Namespace, remoteClient, template.ClientEncryptionStores, encryption.StoreNameKeystore); err != nil {
 			return err
@@ -240,6 +245,7 @@ func ValidateEncryptionStoresSecrets(ctx context.Context, datacenterKey types.Na
 		if err := checkMandatoryEncryptionFields(template.ServerEncryptionStores); err != nil {
 			return err
 		}
+		activeStores = append(activeStores, template.ServerEncryptionStores)
 
 		if err := validateEncryptionStorePassword(ctx, datacenterKey.Namespace, remoteClient, template.ServerEncryptionStores, encryption.StoreNameKeystore); err != nil {
 			return err
@@ -250,7 +256,49 @@ func ValidateEncryptionStoresSecrets(ctx context.Context, datacenterKey types.Na
 		}
 	}
 
+	secretsVersion, err := EncryptionStoresResourceVersion(ctx, datacenterKey.Namespace, remoteClient, activeStores...)
+	if err != nil {
+		return err
+	}
+	if secretsVersion != "" {
+		if template.PodTemplateSpec.Annotations == nil {
+			template.PodTemplateSpec.Annotations = map[string]string{}
+		}
+		template.PodTemplateSpec.Annotations[EncryptionSecretsVersionAnnotation] = secretsVersion
+	}
+
 	return nil
+}
+
+// EncryptionStoresResourceVersion returns a deterministic rollout token based
+// only on the metadata of the Secrets referenced by the encryption stores.
+func EncryptionStoresResourceVersion(ctx context.Context, namespace string, reader client.Reader, stores ...*encryption.Stores) (string, error) {
+	secretNames := map[string]struct{}{}
+	for _, encryptionStores := range stores {
+		for _, name := range encryptionStores.SecretNames() {
+			secretNames[name] = struct{}{}
+		}
+	}
+	if len(secretNames) == 0 {
+		return "", nil
+	}
+
+	names := make([]string, 0, len(secretNames))
+	for name := range secretNames {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	versions := make([]string, 0, len(names))
+	for _, name := range names {
+		secretKey := types.NamespacedName{Namespace: namespace, Name: name}
+		secret := &corev1.Secret{}
+		if err := reader.Get(ctx, secretKey, secret); err != nil {
+			return "", fmt.Errorf("failed to read encryption Secret %s: %w", secretKey, err)
+		}
+		versions = append(versions, fmt.Sprintf("%s:%s:%s", secretKey, secret.UID, secret.ResourceVersion))
+	}
+	return utils.DeepHashString(versions), nil
 }
 
 func validateEncryptionStorePassword(ctx context.Context, namespace string, remoteClient client.Client, stores *encryption.Stores, storeName encryption.StoreName) error {
@@ -274,6 +322,7 @@ func addJmxEncryptionOptions(template *DatacenterConfig) {
 	enableEncryptionOptions(template)
 	addOptionIfMissing(template, fmt.Sprintf("-Djavax.net.ssl.keyStore=%s/%s", StoreMountFullPath(encryption.StoreTypeClient, encryption.StoreNameKeystore), encryption.StoreNameKeystore))
 	addOptionIfMissing(template, fmt.Sprintf("-Djavax.net.ssl.trustStore=%s/%s", StoreMountFullPath(encryption.StoreTypeClient, encryption.StoreNameTruststore), encryption.StoreNameTruststore))
+	addOptionIfMissing(template, "-Dcom.sun.management.jmxremote.ssl.config.file="+jmxSSLConfigFilePath)
 }
 
 func addEncryptionPasswordInjection(template *DatacenterConfig, image string, clientEncryptionEnabled, serverEncryptionEnabled bool) error {
@@ -343,6 +392,30 @@ func addEncryptionPasswordInjection(template *DatacenterConfig, image string, cl
 	index, found := FindVolume(&template.PodTemplateSpec, passwordVolume.Name)
 	AddOrUpdateVolume(template, passwordVolume, index, found)
 
+	if clientEncryptionEnabled {
+		addJmxCredentialsVolume(template)
+	}
+
+	commands := []string{
+		"set -eu",
+		fmt.Sprintf(`yq -i '%s' /config/cassandra.yaml`, strings.Join(yamlAssignments, " | ")),
+	}
+	if clientEncryptionEnabled {
+		jmxPropertiesExpression := fmt.Sprintf(
+			`."javax.net.ssl.keyStorePassword" = load_str("%s/%s") | ."javax.net.ssl.trustStorePassword" = load_str("%s/%s")`,
+			encryptionPasswordsMountPath,
+			clientKeystorePasswordFileName,
+			encryptionPasswordsMountPath,
+			clientTruststorePasswordFileName,
+		)
+		commands = append(
+			commands,
+			"umask 077",
+			fmt.Sprintf(`yq -n -o=props '%s' > %s`, jmxPropertiesExpression, jmxSSLConfigFilePath),
+			fmt.Sprintf("chmod 0600 %s", jmxSSLConfigFilePath),
+		)
+	}
+
 	// Declare the config builder placeholder first so password injection runs after cassandra.yaml is generated.
 	UpdateInitContainer(&template.PodTemplateSpec, reconciliation.ServerConfigContainerName, func(*corev1.Container) {
 		// The container only needs to be declared here to preserve init-container ordering.
@@ -352,7 +425,7 @@ func addEncryptionPasswordInjection(template *DatacenterConfig, image string, cl
 		container.Command = []string{
 			"sh",
 			"-c",
-			fmt.Sprintf(`set -eu; yq -i '%s' /config/cassandra.yaml`, strings.Join(yamlAssignments, " | ")),
+			strings.Join(commands, "; "),
 		}
 		container.Resources = corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{
@@ -369,62 +442,36 @@ func addEncryptionPasswordInjection(template *DatacenterConfig, image string, cl
 			{Name: encryptionPasswordsVolumeName, MountPath: encryptionPasswordsMountPath, ReadOnly: true},
 			{Name: "tmp", MountPath: "/tmp"},
 		}
+		if clientEncryptionEnabled {
+			container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
+				Name:      jmxCredentialsVolumeName,
+				MountPath: jmxCredentialsMountPath,
+			})
+		}
 	})
 
-	if clientEncryptionEnabled {
-		return addJmxPasswordEnvironment(template)
-	}
 	return nil
 }
 
-func addJmxPasswordEnvironment(template *DatacenterConfig) error {
-	keystoreSelector := template.ClientEncryptionStores.PasswordSecretKeySelector(encryption.StoreNameKeystore)
-	truststoreSelector := template.ClientEncryptionStores.PasswordSecretKeySelector(encryption.StoreNameTruststore)
-	if keystoreSelector == nil || truststoreSelector == nil {
-		return fmt.Errorf("client encryption password Secret references are required")
+func addJmxCredentialsVolume(template *DatacenterConfig) {
+	jmxCredentialsVolume := &corev1.Volume{
+		Name: jmxCredentialsVolumeName,
+		VolumeSource: corev1.VolumeSource{
+			EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory},
+		},
 	}
+	index, found := FindVolume(&template.PodTemplateSpec, jmxCredentialsVolume.Name)
+	AddOrUpdateVolume(template, jmxCredentialsVolume, index, found)
 
-	var envErr error
 	UpdateCassandraContainer(&template.PodTemplateSpec, func(container *corev1.Container) {
-		existingJavaToolOptions := ""
-		env := make([]corev1.EnvVar, 0, len(container.Env)+3)
-		for _, envVar := range container.Env {
-			switch envVar.Name {
-			case clientKeystorePasswordEnvName, clientTruststorePasswordEnvName:
-				continue
-			case "JAVA_TOOL_OPTIONS":
-				if envVar.ValueFrom != nil {
-					envErr = fmt.Errorf("cassandra container JAVA_TOOL_OPTIONS cannot use valueFrom when client encryption is enabled")
-					return
-				}
-				existingJavaToolOptions = strings.TrimSpace(envVar.Value)
-			default:
-				env = append(env, envVar)
+		AddOrUpdateVolumeMount(container, jmxCredentialsVolume, jmxCredentialsMountPath)
+		for i := range container.VolumeMounts {
+			if container.VolumeMounts[i].Name == jmxCredentialsVolumeName {
+				container.VolumeMounts[i].ReadOnly = true
+				break
 			}
 		}
-
-		env = append(env,
-			corev1.EnvVar{
-				Name:      clientKeystorePasswordEnvName,
-				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: keystoreSelector},
-			},
-			corev1.EnvVar{
-				Name:      clientTruststorePasswordEnvName,
-				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: truststoreSelector},
-			},
-		)
-
-		jmxPasswordOptions := fmt.Sprintf(
-			"-Djavax.net.ssl.keyStorePassword=$(%s) -Djavax.net.ssl.trustStorePassword=$(%s)",
-			clientKeystorePasswordEnvName,
-			clientTruststorePasswordEnvName,
-		)
-		if existingJavaToolOptions != "" {
-			jmxPasswordOptions = existingJavaToolOptions + " " + jmxPasswordOptions
-		}
-		container.Env = append(env, corev1.EnvVar{Name: "JAVA_TOOL_OPTIONS", Value: jmxPasswordOptions})
 	})
-	return envErr
 }
 
 func enableEncryptionOptions(template *DatacenterConfig) {

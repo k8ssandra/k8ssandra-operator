@@ -250,7 +250,7 @@ func TestHandleEncryptionOptions(t *testing.T) {
 
 	err := HandleEncryptionOptions(dcConfig, "client-image")
 	require.NoError(t, err)
-	assert.Equal(t, 5, len(dcConfig.PodTemplateSpec.Spec.Volumes))
+	assert.Equal(t, 6, len(dcConfig.PodTemplateSpec.Spec.Volumes))
 	assert.True(t, volumeExists(dcConfig.PodTemplateSpec.Spec.Volumes, "client-keystore"))
 	assert.True(t, volumeHasSecretSource(dcConfig.PodTemplateSpec.Spec.Volumes, "client-keystore", "client-keystore-secret"))
 	assert.True(t, volumeExists(dcConfig.PodTemplateSpec.Spec.Volumes, "client-truststore"))
@@ -259,16 +259,23 @@ func TestHandleEncryptionOptions(t *testing.T) {
 	assert.True(t, volumeHasSecretSource(dcConfig.PodTemplateSpec.Spec.Volumes, "server-truststore", "server-truststore-secret"))
 	assert.True(t, volumeExists(dcConfig.PodTemplateSpec.Spec.Volumes, "server-keystore"))
 	assert.True(t, volumeHasSecretSource(dcConfig.PodTemplateSpec.Spec.Volumes, "server-keystore", "server-keystore-secret"))
-	assert.Equal(t, 4, len(dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts))
+	assert.True(t, volumeExists(dcConfig.PodTemplateSpec.Spec.Volumes, jmxCredentialsVolumeName))
+	assert.Equal(t, 5, len(dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts))
 	assert.Equal(t, "client-keystore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[0].Name)
 	assert.Equal(t, "client-truststore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[1].Name)
 	assert.Equal(t, "server-keystore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[2].Name)
 	assert.Equal(t, "server-truststore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[3].Name)
+	assert.Equal(t, corev1.VolumeMount{
+		Name:      jmxCredentialsVolumeName,
+		MountPath: jmxCredentialsMountPath,
+		ReadOnly:  true,
+	}, dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[4])
 	for _, jvmOption := range []string{
 		"-Dcom.sun.management.jmxremote.ssl=true",
 		"-Dcom.sun.management.jmxremote.ssl.need.client.auth=true",
 		fmt.Sprintf("-Djavax.net.ssl.keyStore=%s/keystore", StoreMountFullPath(encryption.StoreTypeClient, encryption.StoreNameKeystore)),
 		fmt.Sprintf("-Djavax.net.ssl.trustStore=%s/truststore", StoreMountFullPath(encryption.StoreTypeClient, encryption.StoreNameTruststore)),
+		"-Dcom.sun.management.jmxremote.ssl.config.file=" + jmxSSLConfigFilePath,
 	} {
 		assert.True(t, utils.SliceContains(dcConfig.CassandraConfig.JvmOptions.AdditionalOptions, jvmOption), fmt.Sprintf("JVM option %s not found", jvmOption))
 	}
@@ -292,18 +299,14 @@ func TestHandleEncryptionOptions(t *testing.T) {
 	assert.Equal(t, "client-image", passwordInit.Image)
 	assert.NotContains(t, passwordInit.Command[2], "test")
 	assert.Contains(t, passwordInit.Command[2], "load_str")
+	assert.Contains(t, passwordInit.Command[2], "yq -n -o=props")
+	assert.Contains(t, passwordInit.Command[2], jmxSSLConfigFilePath)
 	assert.Contains(t, passwordInit.VolumeMounts, corev1.VolumeMount{Name: "tmp", MountPath: "/tmp"})
-	assert.Contains(t, dcConfig.PodTemplateSpec.Spec.Containers[0].Env, corev1.EnvVar{
-		Name: clientKeystorePasswordEnvName,
-		ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-			LocalObjectReference: corev1.LocalObjectReference{Name: "client-keystore-secret"},
-			Key:                  "keystore-password",
-		}},
+	assert.Contains(t, passwordInit.VolumeMounts, corev1.VolumeMount{
+		Name:      jmxCredentialsVolumeName,
+		MountPath: jmxCredentialsMountPath,
 	})
-	assert.Contains(t, dcConfig.PodTemplateSpec.Spec.Containers[0].Env, corev1.EnvVar{
-		Name:  "JAVA_TOOL_OPTIONS",
-		Value: "-Djavax.net.ssl.keyStorePassword=$(K8SSANDRA_CLIENT_KEYSTORE_PASSWORD) -Djavax.net.ssl.trustStorePassword=$(K8SSANDRA_CLIENT_TRUSTSTORE_PASSWORD)",
-	})
+	assert.Empty(t, dcConfig.PodTemplateSpec.Spec.Containers[0].Env)
 	renderedConfig, err := json.Marshal(dcConfig)
 	require.NoError(t, err)
 	assert.NotContains(t, string(renderedConfig), "plaintext-password")
@@ -354,7 +357,7 @@ func TestHandleEncryptionOptionsWithExistingContainers(t *testing.T) {
 
 	err := HandleEncryptionOptions(dcConfig, "client-image")
 	require.NoError(t, err)
-	assert.Equal(t, 5, len(dcConfig.PodTemplateSpec.Spec.Volumes))
+	assert.Equal(t, 6, len(dcConfig.PodTemplateSpec.Spec.Volumes))
 
 	assert.True(t, volumeExists(dcConfig.PodTemplateSpec.Spec.Volumes, "client-keystore"))
 	assert.True(t, volumeHasSecretSource(dcConfig.PodTemplateSpec.Spec.Volumes, "client-keystore", "client-keystore-secret"))
@@ -365,11 +368,12 @@ func TestHandleEncryptionOptionsWithExistingContainers(t *testing.T) {
 	assert.True(t, volumeExists(dcConfig.PodTemplateSpec.Spec.Volumes, "server-keystore"))
 	assert.True(t, volumeHasSecretSource(dcConfig.PodTemplateSpec.Spec.Volumes, "server-keystore", "server-keystore-secret"))
 
-	assert.Equal(t, 4, len(dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts))
+	assert.Equal(t, 5, len(dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts))
 	assert.Equal(t, "client-keystore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[0].Name)
 	assert.Equal(t, "client-truststore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[1].Name)
 	assert.Equal(t, "server-keystore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[2].Name)
 	assert.Equal(t, "server-truststore", dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[3].Name)
+	assert.Equal(t, jmxCredentialsVolumeName, dcConfig.PodTemplateSpec.Spec.Containers[0].VolumeMounts[4].Name)
 	assert.Equal(t, 2, len(dcConfig.PodTemplateSpec.Spec.Containers))
 }
 
@@ -600,18 +604,18 @@ func TestRemoveEncryptionPasswordFields(t *testing.T) {
 
 func TestHandleEncryptionOptionsModes(t *testing.T) {
 	tests := []struct {
-		name                   string
-		clientEncryption       bool
-		serverEncryption       bool
-		externalSecrets        bool
-		expectedPasswordFiles  []string
-		expectCassandraEnvVars bool
+		name                  string
+		clientEncryption      bool
+		serverEncryption      bool
+		externalSecrets       bool
+		expectedPasswordFiles []string
+		expectJMXCredentials  bool
 	}{
 		{
-			name:                   "client encryption",
-			clientEncryption:       true,
-			expectedPasswordFiles:  []string{clientKeystorePasswordFileName, clientTruststorePasswordFileName},
-			expectCassandraEnvVars: true,
+			name:                  "client encryption",
+			clientEncryption:      true,
+			expectedPasswordFiles: []string{clientKeystorePasswordFileName, clientTruststorePasswordFileName},
+			expectJMXCredentials:  true,
 		},
 		{
 			name:                  "server encryption",
@@ -619,11 +623,11 @@ func TestHandleEncryptionOptionsModes(t *testing.T) {
 			expectedPasswordFiles: []string{serverKeystorePasswordFileName, serverTruststorePasswordFileName},
 		},
 		{
-			name:                   "client and server encryption",
-			clientEncryption:       true,
-			serverEncryption:       true,
-			expectedPasswordFiles:  []string{clientKeystorePasswordFileName, clientTruststorePasswordFileName, serverKeystorePasswordFileName, serverTruststorePasswordFileName},
-			expectCassandraEnvVars: true,
+			name:                  "client and server encryption",
+			clientEncryption:      true,
+			serverEncryption:      true,
+			expectedPasswordFiles: []string{clientKeystorePasswordFileName, clientTruststorePasswordFileName, serverKeystorePasswordFileName, serverTruststorePasswordFileName},
+			expectJMXCredentials:  true,
 		},
 		{
 			name:             "external secrets bypass",
@@ -683,11 +687,22 @@ func TestHandleEncryptionOptionsModes(t *testing.T) {
 			}
 
 			cassandraContainer := requireContainer(t, template.PodTemplateSpec.Spec.Containers, reconciliation.CassandraContainerName)
-			if tt.expectCassandraEnvVars {
-				require.NotNil(t, requireEnvVar(t, cassandraContainer.Env, clientKeystorePasswordEnvName).ValueFrom)
-				require.NotNil(t, requireEnvVar(t, cassandraContainer.Env, clientTruststorePasswordEnvName).ValueFrom)
+			require.Empty(t, cassandraContainer.Env)
+			if tt.expectJMXCredentials {
+				jmxVolume := requireVolume(t, template.PodTemplateSpec.Spec.Volumes, jmxCredentialsVolumeName)
+				require.NotNil(t, jmxVolume.EmptyDir)
+				require.Equal(t, corev1.StorageMediumMemory, jmxVolume.EmptyDir.Medium)
+				require.Contains(t, cassandraContainer.VolumeMounts, corev1.VolumeMount{
+					Name:      jmxCredentialsVolumeName,
+					MountPath: jmxCredentialsMountPath,
+					ReadOnly:  true,
+				})
+				require.Contains(t, passwordInit.Command[2], "yq -n -o=props")
+				require.Contains(t, passwordInit.Command[2], jmxSSLConfigFilePath)
 			} else {
-				require.Empty(t, cassandraContainer.Env)
+				_, found := FindVolume(&template.PodTemplateSpec, jmxCredentialsVolumeName)
+				require.False(t, found)
+				require.NotContains(t, passwordInit.Command[2], "yq -n -o=props")
 			}
 
 			renderedConfig, err := json.Marshal(template)
@@ -720,24 +735,22 @@ func TestHandleEncryptionOptionsIsIdempotent(t *testing.T) {
 	require.NoError(t, HandleEncryptionOptions(template, "client-image"))
 	require.NoError(t, HandleEncryptionOptions(template, "client-image"))
 
-	require.Len(t, template.PodTemplateSpec.Spec.Volumes, 5)
+	require.Len(t, template.PodTemplateSpec.Spec.Volumes, 6)
 	require.Len(t, template.PodTemplateSpec.Spec.InitContainers, 2)
 	cassandraContainer := requireContainer(t, template.PodTemplateSpec.Spec.Containers, reconciliation.CassandraContainerName)
-	require.Equal(t, 1, countEnvVars(cassandraContainer.Env, clientKeystorePasswordEnvName))
-	require.Equal(t, 1, countEnvVars(cassandraContainer.Env, clientTruststorePasswordEnvName))
-	require.Equal(t, 1, countEnvVars(cassandraContainer.Env, "JAVA_TOOL_OPTIONS"))
+	require.Empty(t, cassandraContainer.Env)
+	require.Equal(t, 1, countVolumeMounts(cassandraContainer.VolumeMounts, jmxCredentialsVolumeName))
 	require.Equal(t, 1, countStrings(template.CassandraConfig.JvmOptions.AdditionalOptions, "-Dcom.sun.management.jmxremote.ssl=true"))
 	require.Equal(t, 1, countStrings(template.CassandraConfig.JvmOptions.AdditionalOptions, "-Dcom.sun.management.jmxremote.ssl.need.client.auth=true"))
+	require.Equal(t, 1, countStrings(template.CassandraConfig.JvmOptions.AdditionalOptions, "-Dcom.sun.management.jmxremote.ssl.config.file="+jmxSSLConfigFilePath))
 }
 
-func TestHandleEncryptionOptionsPreservesJavaToolOptionsAndReplacesPasswordEnv(t *testing.T) {
+func TestHandleEncryptionOptionsPreservesJavaToolOptions(t *testing.T) {
 	template := newTestEncryptionDatacenterConfig(true, false)
 	template.PodTemplateSpec.Spec.Containers = []corev1.Container{{
 		Name: reconciliation.CassandraContainerName,
 		Env: []corev1.EnvVar{
 			{Name: "EXISTING", Value: "value"},
-			{Name: clientKeystorePasswordEnvName, Value: "old-keystore-password"},
-			{Name: clientTruststorePasswordEnvName, Value: "old-truststore-password"},
 			{Name: "JAVA_TOOL_OPTIONS", Value: " -Dfoo=bar "},
 		},
 	}}
@@ -746,17 +759,11 @@ func TestHandleEncryptionOptionsPreservesJavaToolOptionsAndReplacesPasswordEnv(t
 
 	cassandraContainer := requireContainer(t, template.PodTemplateSpec.Spec.Containers, reconciliation.CassandraContainerName)
 	require.Contains(t, cassandraContainer.Env, corev1.EnvVar{Name: "EXISTING", Value: "value"})
-	require.Equal(t, 1, countEnvVars(cassandraContainer.Env, clientKeystorePasswordEnvName))
-	require.Equal(t, 1, countEnvVars(cassandraContainer.Env, clientTruststorePasswordEnvName))
 	javaToolOptions := requireEnvVar(t, cassandraContainer.Env, "JAVA_TOOL_OPTIONS")
-	require.Equal(
-		t,
-		"-Dfoo=bar -Djavax.net.ssl.keyStorePassword=$(K8SSANDRA_CLIENT_KEYSTORE_PASSWORD) -Djavax.net.ssl.trustStorePassword=$(K8SSANDRA_CLIENT_TRUSTSTORE_PASSWORD)",
-		javaToolOptions.Value,
-	)
+	require.Equal(t, " -Dfoo=bar ", javaToolOptions.Value)
 }
 
-func TestHandleEncryptionOptionsRejectsJavaToolOptionsValueFrom(t *testing.T) {
+func TestHandleEncryptionOptionsPreservesJavaToolOptionsValueFrom(t *testing.T) {
 	template := newTestEncryptionDatacenterConfig(true, false)
 	template.PodTemplateSpec.Spec.Containers = []corev1.Container{{
 		Name: reconciliation.CassandraContainerName,
@@ -771,9 +778,10 @@ func TestHandleEncryptionOptionsRejectsJavaToolOptionsValueFrom(t *testing.T) {
 		}},
 	}}
 
-	err := HandleEncryptionOptions(template, "client-image")
+	require.NoError(t, HandleEncryptionOptions(template, "client-image"))
 
-	require.EqualError(t, err, "cassandra container JAVA_TOOL_OPTIONS cannot use valueFrom when client encryption is enabled")
+	cassandraContainer := requireContainer(t, template.PodTemplateSpec.Spec.Containers, reconciliation.CassandraContainerName)
+	require.NotNil(t, requireEnvVar(t, cassandraContainer.Env, "JAVA_TOOL_OPTIONS").ValueFrom)
 }
 
 func TestEncryptionPasswordHelpersRejectMissingSelectors(t *testing.T) {
@@ -781,9 +789,6 @@ func TestEncryptionPasswordHelpersRejectMissingSelectors(t *testing.T) {
 
 	err := addEncryptionPasswordInjection(template, "client-image", true, false)
 	require.EqualError(t, err, "password Secret reference for client-keystore-password is required")
-
-	err = addJmxPasswordEnvironment(template)
-	require.EqualError(t, err, "client encryption password Secret references are required")
 }
 
 func TestValidateEncryptionStoresSecrets(t *testing.T) {
@@ -810,6 +815,7 @@ func TestValidateEncryptionStoresSecrets(t *testing.T) {
 		err := ValidateEncryptionStoresSecrets(ctx, datacenterKey, template, client, logger)
 
 		require.NoError(t, err)
+		require.NotEmpty(t, template.PodTemplateSpec.Annotations[EncryptionSecretsVersionAnnotation])
 	})
 
 	t.Run("client keystore secret is missing", func(t *testing.T) {
@@ -861,6 +867,7 @@ func TestValidateEncryptionStoresSecrets(t *testing.T) {
 		err := ValidateEncryptionStoresSecrets(ctx, datacenterKey, template, client, logger)
 
 		require.NoError(t, err)
+		require.NotEmpty(t, template.PodTemplateSpec.Annotations[EncryptionSecretsVersionAnnotation])
 	})
 
 	t.Run("server keystore secret is missing", func(t *testing.T) {
@@ -890,6 +897,34 @@ func TestValidateEncryptionStoresSecrets(t *testing.T) {
 
 		require.EqualError(t, err, "truststore secret ref is required when EncryptionStores is used")
 	})
+}
+
+func TestEncryptionStoresResourceVersionChangesWithSecretMetadata(t *testing.T) {
+	stores := newTestEncryptionStores("client")
+	secret := func(name, resourceVersion string) *corev1.Secret {
+		return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Namespace:       "test",
+			Name:            name,
+			UID:             types.UID(name),
+			ResourceVersion: resourceVersion,
+		}}
+	}
+	firstClient := fake.NewClientBuilder().WithObjects(
+		secret("client-keystore-secret", "1"),
+		secret("client-truststore-secret", "1"),
+	).Build()
+	secondClient := fake.NewClientBuilder().WithObjects(
+		secret("client-keystore-secret", "2"),
+		secret("client-truststore-secret", "1"),
+	).Build()
+
+	firstVersion, err := EncryptionStoresResourceVersion(context.Background(), "test", firstClient, stores)
+	require.NoError(t, err)
+	secondVersion, err := EncryptionStoresResourceVersion(context.Background(), "test", secondClient, stores)
+	require.NoError(t, err)
+
+	require.NotEmpty(t, firstVersion)
+	require.NotEqual(t, firstVersion, secondVersion)
 }
 
 func TestValidateEncryptionStorePasswordRejectsMissingSelector(t *testing.T) {
@@ -987,10 +1022,10 @@ func requireEnvVar(t *testing.T, envVars []corev1.EnvVar, name string) corev1.En
 	return corev1.EnvVar{}
 }
 
-func countEnvVars(envVars []corev1.EnvVar, name string) int {
+func countVolumeMounts(volumeMounts []corev1.VolumeMount, name string) int {
 	count := 0
-	for _, envVar := range envVars {
-		if envVar.Name == name {
+	for _, volumeMount := range volumeMounts {
+		if volumeMount.Name == name {
 			count++
 		}
 	}

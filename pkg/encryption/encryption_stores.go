@@ -95,3 +95,40 @@ func (s *Stores) PasswordSecretKeySelector(storeName StoreName) *corev1.SecretKe
 		Key:                  string(storeName) + "-password",
 	}
 }
+
+// SecretNames returns the distinct Secret names referenced by the stores,
+// including dedicated password Secrets.
+func (s *Stores) SecretNames() []string {
+	if s == nil {
+		return nil
+	}
+
+	selectors := []*SecretKeySelector{
+		s.KeystoreSecretRef,
+		s.TruststoreSecretRef,
+		s.KeystorePasswordRef,
+		s.TruststorePasswordSecretRef,
+	}
+	seen := make(map[string]struct{}, len(selectors))
+	names := make([]string, 0, len(selectors))
+	for _, selector := range selectors {
+		if selector == nil || selector.Name == "" {
+			continue
+		}
+		if _, found := seen[selector.Name]; found {
+			continue
+		}
+		seen[selector.Name] = struct{}{}
+		names = append(names, selector.Name)
+	}
+	return names
+}
+
+func (s *Stores) ReferencesSecret(name string) bool {
+	for _, secretName := range s.SecretNames() {
+		if secretName == name {
+			return true
+		}
+	}
+	return false
+}

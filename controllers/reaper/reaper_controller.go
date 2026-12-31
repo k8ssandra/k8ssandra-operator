@@ -24,6 +24,7 @@ import (
 	"github.com/go-logr/logr"
 	cassdcapi "github.com/k8ssandra/cass-operator/apis/cassandra/v1beta1"
 	cassimages "github.com/k8ssandra/cass-operator/pkg/images"
+	k8ssandraapi "github.com/k8ssandra/k8ssandra-operator/apis/k8ssandra/v1alpha1"
 	reaperapi "github.com/k8ssandra/k8ssandra-operator/apis/reaper/v1alpha1"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/annotations"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/cassandra"
@@ -39,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
@@ -196,9 +198,26 @@ func (r *ReaperReconciler) reconcileDeployment(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	encryptionSecretsVersion := ""
+	if actualReaper.Spec.ClientEncryptionStores != nil && !actualReaper.Spec.UseExternalSecrets() {
+		encryptionSecretsVersion, err = cassandra.EncryptionStoresResourceVersion(
+			ctx,
+			actualReaper.Namespace,
+			r.Client,
+			actualReaper.Spec.ClientEncryptionStores,
+		)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	desiredDeployment, err := reaper.MakeDesiredDeploymentType(actualReaper, actualDc, logger, r.ImageRegistry, authVars...)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if encryptionSecretsVersion != "" {
+		if err := setEncryptionSecretsVersion(desiredDeployment, encryptionSecretsVersion); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	if err := r.Get(ctx, deploymentKey, actualDeployment); err != nil {
@@ -461,10 +480,47 @@ func (r *ReaperReconciler) getSecret(ctx context.Context, secretKey types.Namesp
 	return secret, err
 }
 
+func setEncryptionSecretsVersion(workload client.Object, version string) error {
+	switch typed := workload.(type) {
+	case *appsv1.Deployment:
+		annotations.AddAnnotation(&typed.Spec.Template, cassandra.EncryptionSecretsVersionAnnotation, version)
+	case *appsv1.StatefulSet:
+		annotations.AddAnnotation(&typed.Spec.Template, cassandra.EncryptionSecretsVersionAnnotation, version)
+	default:
+		return fmt.Errorf("unexpected Reaper workload type %T", workload)
+	}
+
+	workloadAnnotations := workload.GetAnnotations()
+	delete(workloadAnnotations, k8ssandraapi.ResourceHashAnnotation)
+	workload.SetAnnotations(workloadAnnotations)
+	annotations.AddHashAnnotation(workload)
+	return nil
+}
+
+func (r *ReaperReconciler) encryptionSecretRequests(ctx context.Context, obj client.Object) []ctrl.Request {
+	reapers := &reaperapi.ReaperList{}
+	if err := r.List(ctx, reapers, client.InNamespace(obj.GetNamespace())); err != nil {
+		return nil
+	}
+
+	requests := make([]ctrl.Request, 0)
+	for _, candidate := range reapers.Items {
+		if candidate.Spec.UseExternalSecrets() || !candidate.Spec.ClientEncryptionStores.ReferencesSecret(obj.GetName()) {
+			continue
+		}
+		requests = append(requests, ctrl.Request{NamespacedName: types.NamespacedName{
+			Namespace: candidate.Namespace,
+			Name:      candidate.Name,
+		}})
+	}
+	return requests
+}
+
 func (r *ReaperReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&reaperapi.Reaper{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(r.encryptionSecretRequests)).
 		Complete(r)
 }
