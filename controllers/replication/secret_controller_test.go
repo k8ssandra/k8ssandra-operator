@@ -70,6 +70,7 @@ func TestSecretController(t *testing.T) {
 	t.Run("TargetSecretsPrefixTest", testEnv.ControllerTest(ctx, prefixedSecret))
 	t.Run("VerifySecretIsDeletedComplicated", testEnv.ControllerTest(ctx, verifySecretIsDeletedComplicated))
 	t.Run("GuardInfiniteReplication", testEnv.ControllerTest(ctx, guardInfiniteReplication))
+	t.Run("RejectUnmappedRemoteRoute", testEnv.ControllerTest(ctx, rejectUnmappedRemoteRoute))
 }
 
 // copySecretsFromClusterToCluster Tests:
@@ -268,6 +269,11 @@ func verifySecretIsDeletedComplicated(t *testing.T, ctx context.Context, f *fram
 	require.NoError(remoteClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: remoteNamespaceRemoteCluster}}))
 	require.NoError(localClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: localNamespaceLocalCluster}}))
 	require.NoError(localClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: remoteNamespaceLocalCluster}}))
+	require.NoError(testEnv.AllowSecretReplication(
+		f.DataPlaneContexts[0],
+		localNamespaceLocalCluster,
+		remoteNamespaceRemoteCluster,
+	))
 
 	sec := corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -421,6 +427,14 @@ func wrongClusterIgnoreCopy(t *testing.T, ctx context.Context, f *framework.Fram
 	}
 }
 
+func rejectUnmappedRemoteRoute(t *testing.T, ctx context.Context, f *framework.Framework, namespace string) {
+	replicatedSecret := generateReplicatedSecret(f.DataPlaneContexts[0], namespace)
+	replicatedSecret.Spec.ReplicationTargets[0].Namespace = "unauthorized-target"
+
+	err := f.Client.Create(ctx, replicatedSecret)
+	require.ErrorContains(t, err, "remote Secret replication route")
+}
+
 func generateSecrets(namespace string) []*corev1.Secret {
 	return []*corev1.Secret{
 		{
@@ -570,9 +584,10 @@ func TestSyncSecrets(t *testing.T) {
 
 	target := api.ReplicationTarget{}
 
-	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret")
+	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret", types.UID("test-uid"))
 
-	assert.Equal(orig.GetAnnotations(), dest.GetAnnotations())
+	assert.Equal(orig.GetAnnotations()[coreapi.ResourceHashAnnotation], dest.GetAnnotations()[coreapi.ResourceHashAnnotation])
+	assert.Equal("test-uid", dest.GetAnnotations()[api.ReplicatedSecretOwnerUIDAnnotation])
 	assert.Equal(orig.GetLabels()["label1"], dest.GetLabels()["label1"])
 	assert.Equal(orig.GetLabels()["dropMe"], dest.GetLabels()["dropMe"])
 	assert.Equal([]string(nil), dest.GetFinalizers())
@@ -582,7 +597,7 @@ func TestSyncSecrets(t *testing.T) {
 
 	dest.GetAnnotations()[coreapi.ResourceHashAnnotation] = "9876555"
 
-	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret")
+	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret", types.UID("test-uid"))
 
 	// Verify additional orphan annotation was not removed
 	assert.Contains(dest.GetAnnotations(), secret.OrphanResourceAnnotation)
@@ -635,7 +650,7 @@ func TestRequiresUpdate(t *testing.T) {
 		AddLabels:  map[string]string{"added": "true"},
 	}
 
-	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret")
+	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret", types.UID("test-uid"))
 
 	assert.False(requiresUpdate(orig, dest))
 
@@ -644,7 +659,7 @@ func TestRequiresUpdate(t *testing.T) {
 	assert.True(requiresUpdate(orig, dest))
 	assert.Equal("true", dest.GetLabels()["added"])
 
-	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret")
+	syncSecrets(orig, dest, target, "test-namespace", "test-replicated-secret", types.UID("test-uid"))
 	assert.False(requiresUpdate(orig, dest))
 }
 

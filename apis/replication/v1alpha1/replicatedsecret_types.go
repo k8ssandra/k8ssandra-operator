@@ -21,20 +21,24 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+const (
+	ReplicatedSecretSpecHashAnnotation = "replication.k8ssandra.io/authorized-spec-hash"
+	ReplicatedSecretOwnerUIDAnnotation = "replication.k8ssandra.io/owner-uid"
+)
+
 // EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
 // NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
 
 // ReplicatedSecretSpec defines the desired state of ReplicatedSecret
 type ReplicatedSecretSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// Selector defines which Secrets are replicated. It must be explicit and non-empty.
+	// +kubebuilder:validation:XValidation:rule="(has(self.matchLabels) && size(self.matchLabels) > 0) || (has(self.matchExpressions) && size(self.matchExpressions) > 0)",message="selector must contain at least one matchLabel or matchExpression"
+	Selector *metav1.LabelSelector `json:"selector"`
 
-	// Selector defines which secrets are replicated. If left empty, all the secrets are replicated
-	// +optional
-	Selector *metav1.LabelSelector `json:"selector,omitempty"`
-	// TargetContexts indicates the target clusters to which the secrets are replicated to. If empty, no clusters are targeted
-	// +optional
-	ReplicationTargets []ReplicationTarget `json:"replicationTargets,omitempty"`
+	// ReplicationTargets defines at least one meaningful local or remote replication destination.
+	// An omitted target namespace resolves to the ReplicatedSecret namespace.
+	// +kubebuilder:validation:MinItems=1
+	ReplicationTargets []ReplicationTarget `json:"replicationTargets"`
 }
 
 type ReplicationTarget struct {

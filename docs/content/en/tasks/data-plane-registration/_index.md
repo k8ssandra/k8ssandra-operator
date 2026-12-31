@@ -22,6 +22,12 @@ If the operator was installed in a different namespace than `k8ssandra-operator`
 
 A full list of options for this command can be found by using the `--help` flag. 
 
+#### Authorizing Secret replication
+
+Registering a data plane provides connectivity, but does not authorize Secret replication. Add an exact `spec.secretReplication.namespaceMappings` entry to the generated ClientConfig for every control-plane namespace and data-plane namespace pair that may be used by a ReplicatedSecret. Restart the control-plane operator after changing the ClientConfig.
+
+Mappings do not support wildcards. See [Secure Secret replication]({{< relref "/tasks/secure/secret-replication" >}}) for the required ClientConfig fields, local RBAC checks, and upgrade guidance.
+
 #### Referencing a remote data plane within a K8ssandraCluster
 
 Within the K8ssandraCluster DC list, the k8sContext can be used to reference a remote data plane. When creating ClientConfigs using k8ssandra-client, you will find that you can simply refer to the data plane using the name of the ClientConfig resource. However, if the ClientConfig has been created by hand, the ClientConfig `spec.contextName` and `meta.name` may be different, in which case the `spec.contextName` should be used. We recommend using k8ssandra-client to register data planes due to complexities like these.

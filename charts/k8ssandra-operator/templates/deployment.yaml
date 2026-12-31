@@ -53,6 +53,8 @@ spec:
         {{- end }}
         - name: K8SSANDRA_CONTROL_PLANE
           value: {{ .Values.controlPlane | quote }}
+        - name: K8SSANDRA_SECRET_REPLICATION_ENABLED
+          value: {{ and .Values.controlPlane .Values.global.clusterScopedResources | quote }}
         - name: SERVICE_ACCOUNT_NAME
           valueFrom:
             fieldRef:

@@ -59,6 +59,39 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              secretReplication:
+                description: |-
+                  SecretReplication defines the namespace routes that may receive replicated Secrets through this context.
+                  If omitted or empty, Secret replication to this context is denied.
+                properties:
+                  namespaceMappings:
+                    description: NamespaceMappings contains exact source-to-target
+                      namespace routes. Wildcards are not supported.
+                    items:
+                      description: |-
+                        SecretReplicationNamespaceMapping permits Secret replication from one control-plane namespace to one
+                        namespace in the remote context.
+                      properties:
+                        sourceNamespace:
+                          description: SourceNamespace is the namespace containing
+                            the ReplicatedSecret and source Secrets.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                        targetNamespace:
+                          description: TargetNamespace is the namespace that may receive
+                            replicated Secrets.
+                          maxLength: 63
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                          type: string
+                      required:
+                      - sourceNamespace
+                      - targetNamespace
+                      type: object
+                    type: array
+                type: object
             type: object
         type: object
     served: true

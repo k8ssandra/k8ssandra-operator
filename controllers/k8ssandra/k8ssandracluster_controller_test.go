@@ -1873,40 +1873,45 @@ func waitForConditionStatus(ctx context.Context, t *testing.T, f *framework.Fram
 func verifyReplicatedSecretReconciled(ctx context.Context, t *testing.T, f *framework.Framework, kc *api.K8ssandraCluster) {
 	t.Log("check ReplicatedSecret reconciled")
 
-	rsec := &replicationapi.ReplicatedSecret{}
 	replSecretKey := types.NamespacedName{Name: kc.Name, Namespace: kc.Namespace}
+	kcKey := client.ObjectKeyFromObject(kc)
 
 	assert.Eventually(t, func() bool {
-		err := f.Client.Get(ctx, replSecretKey, rsec)
-		return err == nil
-	}, timeout, interval, "failed to get ReplicatedSecret")
-
-	val, exists := rsec.Labels[api.K8ssandraClusterNameLabel]
-	assert.True(t, exists)
-	assert.Equal(t, kc.Name, val)
-	val, exists = rsec.Labels[api.K8ssandraClusterNamespaceLabel]
-	assert.True(t, exists)
-	assert.Equal(t, kc.Namespace, val)
-
-	assert.Eventually(t, func() bool {
-		return len(kc.Spec.Cassandra.Datacenters) == len(rsec.Spec.ReplicationTargets)
+		cluster := &api.K8ssandraCluster{}
+		if err := f.Client.Get(ctx, kcKey, cluster); err != nil {
+			return false
+		}
+		rsec := &replicationapi.ReplicatedSecret{}
+		if err := f.Client.Get(ctx, replSecretKey, rsec); err != nil {
+			return false
+		}
+		if len(secret.ReplicationTargetsForCluster(cluster)) != len(rsec.Spec.ReplicationTargets) {
+			return false
+		}
+		nameLabel, hasName := rsec.Labels[api.K8ssandraClusterNameLabel]
+		nsLabel, hasNs := rsec.Labels[api.K8ssandraClusterNamespaceLabel]
+		return hasName && hasNs && nameLabel == cluster.Name && nsLabel == cluster.Namespace
 	}, timeout, interval, "ReplicatedSecret does not have the expected number of replication targets")
 
-	conditions := make([]replicationapi.ReplicationCondition, 0)
-	now := metav1.Now()
-
-	for _, target := range rsec.Spec.ReplicationTargets {
-		conditions = append(conditions, replicationapi.ReplicationCondition{
-			Cluster:            target.K8sContextName,
-			Type:               replicationapi.ReplicationDone,
-			Status:             corev1.ConditionTrue,
-			LastTransitionTime: &now,
-		})
-	}
-	rsec.Status.Conditions = conditions
-	err := f.Client.Status().Update(ctx, rsec)
-
-	require.NoError(t, err, "Failed to update ReplicationSecret status")
+	require.Eventually(t, func() bool {
+		rsec := &replicationapi.ReplicatedSecret{}
+		if err := f.Client.Get(ctx, replSecretKey, rsec); err != nil {
+			return false
+		}
+		conditions := make([]replicationapi.ReplicationCondition, 0, len(rsec.Spec.ReplicationTargets))
+		now := metav1.Now()
+		for _, target := range rsec.Spec.ReplicationTargets {
+			conditions = append(conditions, replicationapi.ReplicationCondition{
+				Cluster:            target.K8sContextName,
+				Type:               replicationapi.ReplicationDone,
+				Status:             corev1.ConditionTrue,
+				LastTransitionTime: &now,
+			})
+		}
+		rsec.Status.Conditions = conditions
+		err := f.Client.Status().Update(ctx, rsec)
+		return err == nil
+	}, timeout, interval, "Failed to update ReplicationSecret status")
 }
 
 func verifyReplicatedSecretNotReconciled(ctx context.Context, t *testing.T, f *framework.Framework, kc *api.K8ssandraCluster) {

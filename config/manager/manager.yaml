@@ -31,6 +31,8 @@ spec:
                 fieldPath: metadata.namespace
           - name: K8SSANDRA_CONTROL_PLANE
             value: "true"
+          - name: K8SSANDRA_SECRET_REPLICATION_ENABLED
+            value: "true"
           - name: SERVICE_ACCOUNT_NAME
             valueFrom:
               fieldRef:

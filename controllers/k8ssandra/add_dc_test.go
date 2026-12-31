@@ -222,6 +222,11 @@ func addDcTest(ctx context.Context, f *framework.Framework, test addDcTestFunc, 
 		if err := f.CreateNamespace(namespace); err != nil {
 			t.Fatalf("failed to create namespace %s: %v", namespace, err)
 		}
+		for _, contextName := range f.DataPlaneContexts {
+			if err := testEnv.AllowSecretReplication(contextName, namespace, namespace); err != nil {
+				t.Fatalf("failed to authorize Secret replication in namespace %s: %v", namespace, err)
+			}
+		}
 		var kc *api.K8ssandraCluster
 		if single {
 			kc = addDcSetupForSingleDc(ctx, t, f, namespace)
