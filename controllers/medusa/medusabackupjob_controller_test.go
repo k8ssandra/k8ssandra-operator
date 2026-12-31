@@ -432,7 +432,7 @@ func (f *fakeMedusaClientFactory) NewClient(address string) (medusa.Client, erro
 	return f.clients[address], nil
 }
 
-func (f *fakeMedusaClientFactory) NewClientWithTLS(address string, secret *corev1.Secret) (medusa.Client, error) {
+func (f *fakeMedusaClientFactory) NewClientWithTLS(address string, secret *corev1.Secret, serverName string) (medusa.Client, error) {
 	f.tls = true
 	return f.NewClient(address)
 }
@@ -788,7 +788,7 @@ func (f *flakyMedusaClientFactory) NewClient(address string) (medusa.Client, err
 	return &medusaClientWithFlakyGetBackup{factory: f}, nil
 }
 
-func (f *flakyMedusaClientFactory) NewClientWithTLS(address string, secret *corev1.Secret) (medusa.Client, error) {
+func (f *flakyMedusaClientFactory) NewClientWithTLS(address string, secret *corev1.Secret, serverName string) (medusa.Client, error) {
 	return f.NewClient(address)
 }
 
