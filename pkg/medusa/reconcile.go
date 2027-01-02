@@ -14,6 +14,7 @@ import (
 	"github.com/k8ssandra/cass-operator/pkg/reconciliation"
 	k8ss "github.com/k8ssandra/k8ssandra-operator/apis/k8ssandra/v1alpha1"
 	api "github.com/k8ssandra/k8ssandra-operator/apis/medusa/v1alpha1"
+	goalesceutils "github.com/k8ssandra/k8ssandra-operator/pkg/goalesce"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/images"
 	"github.com/k8ssandra/k8ssandra-operator/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
@@ -304,6 +305,12 @@ func UpdateMedusaInitContainer(dcConfig *cassandra.DatacenterConfig, medusaSpec 
 	restoreContainer.Env = medusaEnvVars(medusaSpec, k8cName, useExternalSecrets, "RESTORE")
 	restoreContainer.VolumeMounts = medusaVolumeMounts(dcConfig, medusaSpec, k8cName)
 	restoreContainer.Resources = medusaInitContainerResources(medusaSpec)
+	if found {
+		*restoreContainer = goalesceutils.MergeCRs(
+			dcConfig.PodTemplateSpec.Spec.InitContainers[restoreContainerIndex],
+			*restoreContainer,
+		)
+	}
 
 	if medusaSpec.Pitr != nil {
 		// The map may be shared with the K8ssandraCluster spec, so copy it before writing.
@@ -443,7 +450,7 @@ func CreateMedusaMainContainer(dcConfig *cassandra.DatacenterConfig, medusaSpec 
 
 func UpdateMedusaMainContainer(dcConfig *cassandra.DatacenterConfig, medusaContainer *corev1.Container) {
 	cassandra.UpdateContainer(&dcConfig.PodTemplateSpec, "medusa", func(c *corev1.Container) {
-		*c = *medusaContainer
+		*c = goalesceutils.MergeCRs(*c, *medusaContainer)
 	})
 }
 
